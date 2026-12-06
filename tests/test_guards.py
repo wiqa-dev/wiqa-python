@@ -221,3 +221,54 @@ async def test_query_guard_can_be_turned_off(caplog: Any):
 
     async with await _client(app) as client:
         assert (await client.get("/x")).status_code == 200
+
+
+# ---------- user text used as a regex (seen in a real FastAPI + Motor app) ----------
+
+def _search_app(mode: str, findings: list) -> FastAPI:
+    import re
+
+    app = _app(mode, findings)
+    db = AsyncMongoMockClient()["shop"]
+
+    @app.get("/raw")
+    async def raw(q: str) -> dict:  # vulnerable: {"$regex": q}
+        await db.items.count_documents({"$or": [{"title": {"$regex": q, "$options": "i"}}]})
+        return {"ok": True}
+
+    @app.get("/compiled")
+    async def compiled(q: str) -> dict:  # vulnerable: re.compile(q), as $regex and as the field value
+        await db.items.count_documents({"description": {"$regex": re.compile(q, re.IGNORECASE)}})
+        await db.items.count_documents({"title": re.compile(q)})
+        return {"ok": True}
+
+    @app.get("/escaped")
+    async def escaped(q: str) -> dict:  # safe
+        await db.items.count_documents({"title": {"$regex": re.escape(q), "$options": "i"}})
+        await db.items.count_documents({"title": q})  # plain equality, never a regex
+        return {"ok": True}
+
+    return app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/raw", "/compiled"])
+async def test_user_regex_with_nested_quantifiers_is_blocked(route: str) -> None:
+    findings: list = []
+    async with await _client(_search_app("block", findings)) as client:
+        assert (await client.get(route, params={"q": "مطبخ (خشب)"})).status_code == 200
+        assert (await client.get(route, params={"q": "(a+)+$"})).status_code == 403
+    # monitor mode lets the request run, so the query-level guard sees the regex reach MongoDB
+    findings.clear()
+    async with await _client(_search_app("monitor", findings)) as client:
+        await client.get(route, params={"q": "(a+)+$"})
+    assert any(f.kind == "regex-dos" and f.location.startswith("mongo.") for f in findings)
+
+
+@pytest.mark.asyncio
+async def test_escaped_search_never_reaches_the_query_guard() -> None:
+    findings: list = []
+    async with await _client(_search_app("monitor", findings)) as client:
+        await client.get("/escaped", params={"q": "(a+)+$"})
+    # the request-level scan still reports the suspicious value, but no query used it as a regex
+    assert not [f for f in findings if f.location.startswith("mongo.")]

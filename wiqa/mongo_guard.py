@@ -57,12 +57,30 @@ def _scan(node: Any, inputs: context.RequestInputs, depth: int, count: list[int]
                 yield ("nosql-injection", key)
             if key in JS_OPERATORS and _js_has_user_text(value, inputs):
                 yield ("js-injection", key)
-            if key == "$regex" and isinstance(value, str) and value in inputs.strings and regex_risk(value):
+            if key == "$regex" and _is_risky_user_regex(_pattern_text(value), inputs):
                 yield ("regex-dos", "$regex")
-            yield from _scan(value, inputs, depth + 1, count)
+            elif key != "$regex":
+                yield from _scan(value, inputs, depth + 1, count)
     elif isinstance(node, (list, tuple)):
         for item in node:
             yield from _scan(item, inputs, depth + 1, count)
+    elif not isinstance(node, str) and _is_risky_user_regex(_pattern_text(node), inputs):
+        # {"name": re.compile(user_text)} -- a compiled pattern used directly as the field value
+        yield ("regex-dos", "$regex")
+
+
+def _pattern_text(value: Any) -> str | None:
+    """The regex source of a str, re.Pattern or bson.Regex value; None for anything else."""
+    if isinstance(value, str):
+        return value
+    pattern = getattr(value, "pattern", None)
+    if isinstance(pattern, bytes):
+        pattern = pattern.decode("utf-8", "replace")
+    return pattern if isinstance(pattern, str) else None
+
+
+def _is_risky_user_regex(pattern: str | None, inputs: context.RequestInputs) -> bool:
+    return pattern is not None and pattern in inputs.strings and regex_risk(pattern)
 
 
 def _js_has_user_text(value: Any, inputs: context.RequestInputs) -> bool:
