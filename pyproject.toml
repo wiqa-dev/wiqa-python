@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wiqa"
-version = "0.1.0"
-description = "In-app security layer for FastAPI + MongoDB: stops NoSQL injection and ReDoS, explains attacks in Arabic and English"
+version = "0.2.0"
+description = "In-app security layer for FastAPI: stops NoSQL and SQL injection, ReDoS and XSS at the query level, explains attacks in Arabic and English"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Wiqa", email = "wiqa@shift-agency.net" }]
-keywords = ["security", "fastapi", "starlette", "mongodb", "nosql-injection", "redos", "middleware", "arabic"]
+keywords = ["security", "fastapi", "starlette", "mongodb", "nosql-injection", "sql-injection", "xss", "redos", "sqlalchemy", "pymongo", "middleware", "arabic"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Framework :: FastAPI",
