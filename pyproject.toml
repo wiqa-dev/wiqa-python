@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wiqa"
-version = "0.5.0"
+version = "0.6.0"
 description = "In-app security layer for FastAPI, Flask and Django: stops NoSQL/SQL/command injection, path traversal, SSRF, ReDoS and XSS where they hit, explains attacks in Arabic and English"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Wiqa", email = "wiqa@shift-agency.net" }]
-keywords = ["security", "fastapi", "starlette", "flask", "django", "mongodb", "nosql-injection", "sql-injection", "xss", "redos", "ssrf", "path-traversal", "command-injection", "sqlalchemy", "pymongo", "middleware", "arabic"]
+keywords = ["security", "fastapi", "starlette", "flask", "django", "mongodb", "nosql-injection", "sql-injection", "xss", "redos", "ssrf", "path-traversal", "command-injection", "idor", "sqlalchemy", "pymongo", "middleware", "arabic"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Framework :: FastAPI",

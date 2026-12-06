@@ -10,7 +10,7 @@ Wiqa is an open-source security layer that runs *inside* your app, not in front 
 
 This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy or the Django ORM**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.5). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.6). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -24,6 +24,7 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 | Command injection | `8.8.8.8; cat /etc/passwd` into `subprocess.run(..., shell=True)` | Runs any command on your server |
 | Path traversal | `../../.env` into `open(os.path.join("uploads", name))` | Reads or deletes files outside the folder |
 | SSRF | `http://169.254.169.254/` into a "fetch this URL" feature | Reaches internal services and cloud keys |
+| IDOR (opt-in) | `GET /orders/2001` while logged in as someone else | Reads or changes other users' records |
 
 ## How it decides (and why Arabic text is safe)
 
@@ -99,6 +100,25 @@ Off by default (`ban_after=None`). A banned client gets `403` with `error: "bann
 
 Behind a proxy every request seems to come from the proxy, so **set `client_ip_header`** or one attacker could get everyone banned. Wiqa logs a warning if bans are on and it sees a proxy without that setting, and it never bans loopback addresses. Set it only when a proxy you control rewrites that header, or users could fake it. Bans live in memory per process: with several workers each keeps its own count, and a restart clears them.
 
+### Stop users opening each other's records (IDOR, opt-in)
+
+Tell Wiqa who the user is, and which records have an owner:
+
+```python
+from wiqa import owned_by, set_user
+
+owned_by("orders", "owner_id")                      # MongoDB collection
+owned_by(Invoice, "owner_id")                       # SQLAlchemy model or Django model
+owned_by("projects", "owner_id", shared_if=lambda p: p.get("public"))  # public records pass
+
+async def current_user(...):                        # your existing auth dependency
+    user = ...
+    set_user(user.id, also=[user.company_id], admin=user.is_admin)
+    return user
+```
+
+A request is flagged only when **the user named the record** (its id is in the URL path or in an id-like field such as `order_id`), the record came back from the database, and **its owner is someone else**. The order of ids is never a signal: a user opening their own orders 1050, 1051 … 1056 is never stopped, while one walking through other users' ids is, and with `ban_after` gets banned. Shared records (`also=`), admins and `shared_if` never fire, and requests without `set_user` are not checked. On MongoDB, `update_one`/`delete_one` on someone else's record are stopped before they run (one extra lookup of the owner field).
+
 Raw values (passwords, search text) are never logged. No dependencies, no network calls, no telemetry.
 
 ## Try it yourself (the demo)
@@ -109,7 +129,7 @@ Raw values (passwords, search text) are never logged. No dependencies, no networ
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 96 tests
+.venv/bin/python -m pytest -q            # 109 tests
 ```
 
 ## What it does not do (yet)
@@ -118,6 +138,7 @@ python -m venv .venv
 - With WSGI (Flask, Django), queries that run while a streaming response is being sent are not checked at the query level.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
+- IDOR: MongoDB `find()` cursors by id, SQLAlchemy bulk `update()`/`delete()` statements and raw SQL are not checked yet; `find_one`, ORM objects and Django models are.
 - SSRF: the host the user sent is checked after DNS. A public URL that **redirects** to an internal address is not caught yet: turn redirects off (`follow_redirects=False`) for user URLs. `uvloop` resolution is not hooked.
 - XSS is detected in the **input**. It does not encode your output, so keep escaping in your templates.
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
@@ -131,7 +152,8 @@ python -m venv .venv
 - **Done in 0.3:** a short end-user message with a reference id, temporary bans for repeat attackers.
 - **Done in 0.4:** Flask, Django and any WSGI app; the Django ORM SQL guard.
 - **Done in 0.5:** command injection, path traversal and SSRF, checked at the call itself.
-- **Next:** IDOR (ownership checks), then brute-force and error-leak protection.
+- **Done in 0.6:** IDOR through ownership rules.
+- **Next:** brute-force on login, error leaks, unsafe deserialization, startup misconfiguration warnings.
 - **Later:** an optional findings dashboard, WhatsApp alerts, Node.js.
 
 ## Security
@@ -160,6 +182,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 - **حقن أوامر السيرفر** (command injection)، زي `; cat /etc/passwd` في أمر بيتنفذ بـ `shell=True`.
 - **الخروج من الفولدر** (path traversal)، زي `../../.env` في اسم ملف.
 - **SSRF**، يعني رابط من اليوزر يخلّي السيرفر يكلّم حاجة داخلية زي `169.254.169.254` أو `localhost`.
+- **IDOR**، يعني يوزر يغيّر الرقم في الرابط ويفتح طلب أو فاتورة بتاعة حد تاني. ده بيشتغل لما تقول للمكتبة مين اليوزر (`set_user`) وإيه اللي ليه صاحب (`owned_by`). واللي بيفتح حاجاته هو بالترتيب عمره ما بيتمنع.
 
 ### هل هتمنع العربي؟
 

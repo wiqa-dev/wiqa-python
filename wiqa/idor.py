@@ -1,0 +1,208 @@
+"""IDOR (broken object-level access): a user opening a record that belongs to someone else.
+
+A request is never judged by its ids alone. Walking 1050, 1051, ... 1056 is normal when those orders
+are yours, so sequences are not a signal. Ownership is. A finding needs all of:
+  1. the app said who the user is:     wiqa.set_user(user.id)            (in its auth dependency)
+  2. the app said what "owned" means:  wiqa.owned_by("orders", "owner_id")
+  3. the user named the record:        its id is in the URL path or in an id-like field (order_id, ids...)
+  4. the record that came back from the database is owned by someone else, and is not shared.
+Admins (set_user(..., admin=True)), team access (also=[team_id]) and public records (shared_if=...)
+never fire. Requests where set_user was not called (anonymous endpoints) are not checked.
+
+Repeated IDOR findings count as attacks, so ban_after bans a client walking through other users' ids,
+while a client walking through their own never collects a single strike.
+
+Covered: MongoDB (find_one, find_one_and_*, update_one, replace_one, delete_one, and any query that
+filters on another user's owner value), SQLAlchemy ORM objects (load event) and Django models
+(post_init). Writes on MongoDB are checked before they run, with one extra lookup of the owner field.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable
+
+from . import context
+from .detect import Finding
+
+ID_KEY = re.compile(r"(^|[_\-.])(id|ids|pk|uuid|uid)$|[a-z](Id|Ids|ID|Uuid)$|^(id|ids|pk|uuid)$", re.IGNORECASE)
+MONGO_WRITE_ONE = ("update_one", "replace_one", "delete_one",
+                   "find_one_and_update", "find_one_and_replace", "find_one_and_delete")
+MONGO_READ_ONE = ("find_one",)
+
+
+@dataclass(frozen=True)
+class Rule:
+    field: str
+    shared_if: Callable[[Any], bool] | None = None
+
+
+_collection_rules: dict[str, Rule] = {}
+
+
+def owned_by(target: Any, field: str = "owner_id", shared_if: Callable[[Any], bool] | None = None) -> None:
+    """Declare that records of `target` belong to the user in `field`.
+
+    target: a MongoDB collection name ("orders"), a SQLAlchemy mapped class, or a Django model class.
+    shared_if: optional record -> bool; True means everyone may open it (a public project, a listing).
+    """
+    rule = Rule(field, shared_if)
+    if isinstance(target, str):
+        _collection_rules[target] = rule
+        return
+    if _is_django_model(target):
+        _watch_django(target, rule)
+        return
+    _watch_sqlalchemy(target, rule)
+
+
+def set_user(user_id: Any, *, also: Iterable[Any] = (), admin: bool = False) -> None:
+    """Tell Wiqa who is making this request. Call it where your app authenticates the user.
+
+    also: other owner values this user may open (their company, team or parent account).
+    admin: skip ownership checks for this request.
+    Outside a request (scripts, jobs) it does nothing.
+    """
+    inputs = context.current()
+    if inputs is None or user_id is None:
+        return
+    inputs.user_set = True
+    inputs.admin = admin
+    inputs.owners = frozenset(str(v) for v in (user_id, *also) if v is not None)
+
+
+def clear_rules() -> None:
+    """Forget Mongo collection rules (tests)."""
+    _collection_rules.clear()
+
+
+# ---------- the decision ----------
+
+def _checked(inputs: context.RequestInputs | None) -> bool:
+    return inputs is not None and inputs.user_set and not inputs.admin
+
+
+def check_record(rule: Rule, owner: Any, record: Any, named: bool,
+                 inputs: context.RequestInputs, location: str) -> list[Finding]:
+    """One record that came back: is it someone else's, and did the user ask for it by id?"""
+    if not named or owner is None or str(owner) in inputs.owners:
+        return []
+    if rule.shared_if is not None:
+        try:
+            if rule.shared_if(record):
+                return []
+        except Exception:  # a broken shared_if must not turn into a block
+            return []
+    return [Finding("idor", location, "other-owner")]
+
+
+def is_named(values: Iterable[Any], inputs: context.RequestInputs) -> bool:
+    return any(not isinstance(v, (bool, dict, list)) and v is not None and str(v) in inputs.id_values
+               for v in values)
+
+
+# ---------- MongoDB ----------
+
+def mongo_rule(collection: Any) -> Rule | None:
+    return _collection_rules.get(getattr(collection, "name", "")) if _collection_rules else None
+
+
+def _filter_fields(spec: Any) -> list[tuple[str, Any]]:
+    """Top-level equality fields of a filter, including inside $and and {"$eq": v}."""
+    pairs: list[tuple[str, Any]] = []
+    if not isinstance(spec, dict):
+        return pairs
+    for key, value in spec.items():
+        if key == "$and" and isinstance(value, list):
+            for part in value:
+                pairs.extend(_filter_fields(part))
+        elif isinstance(key, str) and not key.startswith("$"):
+            if isinstance(value, dict) and "$eq" in value:
+                value = value["$eq"]
+            pairs.append((key, value))
+    return pairs
+
+
+@dataclass
+class MongoPlan:
+    rule: Rule
+    location: str
+    named: bool
+    lookup: bool  # write that needs the owner fetched before it runs
+    inspect_result: bool  # read whose returned document is checked
+
+
+def mongo_before(collection: Any, method: str, spec: Any) -> MongoPlan | None:
+    """Checks that need no database access; returns what to do around the call."""
+    inputs = context.current()
+    if not _checked(inputs):
+        return None
+    rule = mongo_rule(collection)
+    if rule is None:
+        return None
+    location = f"mongo.{getattr(collection, 'name', '?')}.{method}"
+    fields = _filter_fields(spec)
+    owner_values = [v for k, v in fields if k == rule.field]
+    if owner_values:
+        if all(str(v) in inputs.owners for v in owner_values):
+            return None  # the query is scoped to this user: nothing to check
+        if is_named(owner_values, inputs):
+            for finding in [Finding("idor", location, "other-owner-filter")]:
+                inputs.handle(finding)
+        return None
+    named = is_named((v for _, v in fields), inputs)
+    if not named:
+        return None
+    return MongoPlan(rule, location, named, method in MONGO_WRITE_ONE, method in MONGO_READ_ONE)
+
+
+def mongo_check_doc(plan: MongoPlan, doc: Any) -> None:
+    inputs = context.current()
+    if not _checked(inputs) or not isinstance(doc, dict):
+        return
+    for finding in check_record(plan.rule, doc.get(plan.rule.field), doc, plan.named, inputs, plan.location):
+        inputs.handle(finding)
+
+
+def mongo_projection(plan: MongoPlan) -> dict[str, int] | None:
+    return None if plan.rule.shared_if is not None else {plan.rule.field: 1}
+
+
+# ---------- SQLAlchemy ----------
+
+def _watch_sqlalchemy(model: Any, rule: Rule) -> None:
+    from sqlalchemy import event, inspect as sa_inspect
+
+    def on_load(target: Any, _context: Any) -> None:
+        inputs = context.current()
+        if not _checked(inputs):
+            return
+        identity = sa_inspect(target).identity or ()
+        location = f"sql.{getattr(model, '__tablename__', model.__name__)}"
+        for finding in check_record(rule, getattr(target, rule.field, None), target,
+                                    is_named(identity, inputs), inputs, location):
+            inputs.handle(finding)
+
+    if not event.contains(model, "load", on_load):
+        event.listen(model, "load", on_load)
+
+
+# ---------- Django ----------
+
+def _is_django_model(target: Any) -> bool:
+    return isinstance(target, type) and hasattr(target, "_meta") and hasattr(target, "objects")
+
+
+def _watch_django(model: Any, rule: Rule) -> None:
+    from django.db.models.signals import post_init
+
+    def on_init(sender: Any, instance: Any, **kwargs: Any) -> None:
+        inputs = context.current()
+        if not _checked(inputs) or instance.pk is None:
+            return
+        location = f"django.{model._meta.db_table}"
+        for finding in check_record(rule, getattr(instance, rule.field, None), instance,
+                                    is_named([instance.pk], inputs), inputs, location):
+            inputs.handle(finding)
+
+    post_init.connect(on_init, sender=model, weak=False, dispatch_uid=f"wiqa-idor-{model._meta.label}")

@@ -18,7 +18,7 @@ import functools
 import inspect
 from typing import Any, Callable, Iterator
 
-from . import context
+from . import context, idor
 from .detect import Finding, regex_risk
 
 MAX_DEPTH = 32
@@ -90,14 +90,15 @@ def _js_has_user_text(value: Any, inputs: context.RequestInputs) -> bool:
     return any(len(s) >= MIN_JS_TAINT_LEN and s in code for s in inputs.strings)
 
 
-def _guard(collection: Any, method: str, signature: inspect.Signature, args: tuple, kwargs: dict) -> None:
+def _guard(collection: Any, method: str, signature: inspect.Signature, args: tuple, kwargs: dict) -> Any:
+    """Injection checks on the query documents; returns the filter (for the IDOR check) or None."""
     inputs = context.current()
     if inputs is None:
-        return
+        return None
     try:
         bound = dict(signature.bind_partial(collection, *args, **kwargs).arguments)
     except TypeError:
-        return  # let the driver raise its own error for a bad call
+        return None  # let the driver raise its own error for a bad call
     # find()/find_raw_batches() are declared as (*args, **kwargs): the filter is the first positional
     extra = bound.pop("kwargs", None) or {}
     bound.update({k: v for k, v in extra.items() if k in QUERY_ARGS})
@@ -109,21 +110,34 @@ def _guard(collection: Any, method: str, signature: inspect.Signature, args: tup
         if arg in bound and bound[arg] is not None:
             for finding in check(bound[arg], inputs, f"mongo.{name}.{method}"):
                 inputs.handle(finding)
+    return bound.get("filter")
 
 
-def _wrap(original: Callable, method: str) -> Callable:
+def _wrap(original: Callable, method: str, find_one: Callable | None) -> Callable:
     signature = inspect.signature(original)
     if inspect.iscoroutinefunction(original):
         @functools.wraps(original)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            _guard(self, method, signature, args, kwargs)
-            return await original(self, *args, **kwargs)
+            spec = _guard(self, method, signature, args, kwargs)
+            plan = idor.mongo_before(self, method, spec) if spec is not None else None
+            if plan is not None and plan.lookup and find_one is not None:
+                idor.mongo_check_doc(plan, await find_one(self, spec, idor.mongo_projection(plan)))
+            result = await original(self, *args, **kwargs)
+            if plan is not None and plan.inspect_result:
+                idor.mongo_check_doc(plan, result)
+            return result
         return async_wrapper
 
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        _guard(self, method, signature, args, kwargs)
-        return original(self, *args, **kwargs)
+        spec = _guard(self, method, signature, args, kwargs)
+        plan = idor.mongo_before(self, method, spec) if spec is not None else None
+        if plan is not None and plan.lookup and find_one is not None:
+            idor.mongo_check_doc(plan, find_one(self, spec, idor.mongo_projection(plan)))
+        result = original(self, *args, **kwargs)
+        if plan is not None and plan.inspect_result:
+            idor.mongo_check_doc(plan, result)
+        return result
     return wrapper
 
 
@@ -131,10 +145,12 @@ def patch_class(cls: type) -> bool:
     """Wrap the query methods of a collection class once. Returns True if it was patched now."""
     if getattr(cls, _PATCHED, False):
         return False
+    find_one = cls.__dict__.get("find_one")  # unpatched, for the owner lookup before writes
+    find_one = find_one if callable(find_one) else None
     for method in METHODS:
         original = cls.__dict__.get(method)
         if callable(original):
-            setattr(cls, method, _wrap(original, method))
+            setattr(cls, method, _wrap(original, method, find_one))
     setattr(cls, _PATCHED, True)
     return True
 

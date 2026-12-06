@@ -188,3 +188,39 @@ def test_wsgi_app_that_starts_its_response_lazily():
 
     response = Client(WiqaWSGIMiddleware(lazy_app, mode="block")).get("/", environ_base=PEER)
     assert response.status_code == 200 and response.data == b"hello"
+
+
+def test_django_idor_on_model_objects():
+    app = _django_app(mode="block")
+    from django.db import connection, models
+    from django.http import JsonResponse
+    from django.urls import clear_url_caches, path
+
+    from wiqa import owned_by, set_user
+
+    urls = sys.modules["wiqa_test_django_urls"]
+    if not hasattr(urls, "Note"):
+        class Note(models.Model):
+            owner_id = models.CharField(max_length=20)
+
+            class Meta:
+                app_label = "wiqa_tests"
+
+        with connection.schema_editor() as editor:
+            editor.create_model(Note)
+        Note.objects.bulk_create([Note(id=1, owner_id="ali"), Note(id=2, owner_id="ali"), Note(id=7, owner_id="sara")])
+        owned_by(Note, "owner_id")
+
+        def note(request, note_id):
+            set_user(request.headers.get("X-User"))
+            return JsonResponse({"id": Note.objects.get(pk=note_id).pk})
+
+        urls.Note = Note
+        urls.urlpatterns.append(path("notes/<int:note_id>", note))
+        clear_url_caches()
+
+    client = Client(app)
+    for note_id in (1, 2):
+        assert client.get(f"/notes/{note_id}", headers={"X-User": "ali"}, environ_base=PEER).status_code == 200
+    theirs = client.get("/notes/7", headers={"X-User": "ali"}, environ_base=PEER)
+    assert theirs.status_code == 403 and theirs.get_json()["kind"] == "idor"

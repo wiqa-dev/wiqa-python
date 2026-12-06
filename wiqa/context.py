@@ -18,6 +18,7 @@ MAX_STRINGS = 2_000
 MAX_STRING_LEN = 10_000
 MAX_OPERATOR_VALUES = 200
 MAX_DEPTH = 32
+MAX_ID_VALUES = 500
 TRACKED_HEADERS = (b"user-agent", b"referer")
 
 
@@ -43,6 +44,11 @@ class RequestInputs:
     blocked: Finding | None = None
     # per-request values the guards derive once from strings (path suspects, user hosts...)
     cache: dict[str, Any] = field(default_factory=dict)
+    # IDOR: values the user used to name records (path segments, id-like fields), and who they are
+    id_values: set[str] = field(default_factory=set)
+    user_set: bool = False
+    admin: bool = False
+    owners: frozenset[str] = frozenset()
 
     def derived(self, key: str, build: Callable[[list[str]], Any]) -> Any:
         if key not in self.cache:
@@ -86,6 +92,7 @@ def collect(
 ) -> RequestInputs:
     inputs = RequestInputs(path=path)
     strings: dict[str, None] = {}  # insertion-ordered set
+    ids = inputs.id_values
 
     def add(value: str) -> None:
         if value and len(strings) < MAX_STRINGS:
@@ -94,18 +101,43 @@ def collect(
     for key, value in list(query_pairs) + list(form_pairs):
         add(key)
         add(value)
+        if _is_id_key(key) and value and len(ids) < MAX_ID_VALUES:
+            ids.add(value)
         operator = _bracket_operator(key)
         if operator:
             _add_operator(inputs, {operator: value})
     _walk(body, add, inputs, 0)
+    _collect_ids(body, ids, False, 0)
     for segment in path.split("/"):
         add(unquote(segment))
+        if segment and len(ids) < MAX_ID_VALUES:
+            ids.add(unquote(segment))
     for name, value in headers:
         if name.lower() in TRACKED_HEADERS:
             add(value.decode("latin-1"))
 
     inputs.strings = list(strings)
     return inputs
+
+
+def _is_id_key(key: str) -> bool:
+    from .idor import ID_KEY  # local: idor imports this module
+
+    return bool(ID_KEY.search(key.split("[")[0]))
+
+
+def _collect_ids(node: Any, ids: set[str], under_id_key: bool, depth: int) -> None:
+    """Values of id-like JSON fields ({"order_id": 1053}, {"ids": ["a", "b"]}), numbers included."""
+    if depth > MAX_DEPTH or len(ids) >= MAX_ID_VALUES:
+        return
+    if isinstance(node, dict):
+        for key, value in node.items():
+            _collect_ids(value, ids, isinstance(key, str) and _is_id_key(key), depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_ids(item, ids, under_id_key, depth + 1)
+    elif under_id_key and isinstance(node, (str, int)) and not isinstance(node, bool):
+        ids.add(str(node))
 
 
 def _bracket_operator(key: str) -> str | None:

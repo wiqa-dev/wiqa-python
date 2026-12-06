@@ -65,6 +65,14 @@ _TEXT = {
                   "Path(base, name).resolve().is_relative_to(Path(base).resolve()). "
                   "والأحسن تخزّن الملفات بـ id من عندك مش بالاسم اللي اليوزر بعته.",
     },
+    "idor": {
+        "ar": "المستخدم طلب سجل برقمه وطلع مش بتاعه ({detail}) في {location}. "
+              "ده معناه إن أي حد يقدر يغيّر الرقم في الرابط ويشوف أو يعدّل بيانات غيره.",
+        "en": "The user asked for a record by its id and it belongs to someone else ({detail}) in {location}. "
+              "Anyone can change the id in the URL and read or change other users' data.",
+        "fix_ar": "ضيف صاحب السجل في الـ query نفسها: find_one({\"_id\": id, \"owner_id\": user.id}) "
+                  "أو .filter(id=id, owner=request.user)، وارجع 404 لو مالقيتوش.",
+    },
     "ssrf": {
         "ar": "رابط أو host جاي من اليوزر خلّى السيرفر يتصل بعنوان داخلي ({detail}). "
               "المهاجم يقدر يوصل لخدمات جوه السيرفر أو الشبكة، أو يسرق مفاتيح السحابة من الـ metadata.",
