@@ -23,7 +23,7 @@ Normal input passes: Arabic text, names like `O'Brien`, prices like `$15`, phone
 ## Install and use
 
 ```bash
-pip install wiqa   # not on PyPI yet; for now: pip install -e .
+pip install wiqa
 ```
 
 ```python
