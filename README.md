@@ -8,9 +8,9 @@
 
 Wiqa is an open-source security layer that runs *inside* your app, not in front of it. It sees the request, and it also sees the exact query your code is about to send to the database, so it can tell "someone tried" apart from "the attack actually reached your database". It explains every finding in Arabic and English. Nothing leaves your server.
 
-This repository is the Python library for **FastAPI / Starlette**, with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
+This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy or the Django ORM**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.3). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.4). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -25,7 +25,7 @@ This repository is the Python library for **FastAPI / Starlette**, with **MongoD
 ## How it decides (and why Arabic text is safe)
 
 1. **Request check:** every query-string, form and JSON value is scanned for XSS, ReDoS and MongoDB operators.
-2. **Query check:** Wiqa hooks pymongo/Motor and SQLAlchemy. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
+2. **Query check:** Wiqa hooks pymongo/Motor, SQLAlchemy and Django's database connections. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
 
 A finding at step 2 is confirmed: the attack reached your database. Parameterized SQL and app-written operators never trigger it, whatever the user typed.
 
@@ -45,7 +45,26 @@ app = FastAPI()
 app.add_middleware(WiqaMiddleware, mode="monitor")  # log only. Switch to "block" when you trust it.
 ```
 
-That is all. The database guards install themselves for whichever drivers are present (pymongo, Motor, SQLAlchemy). If you use CORS, add Wiqa **before** `CORSMiddleware` so blocked responses still carry CORS headers.
+**Flask:**
+
+```python
+from wiqa import WiqaWSGIMiddleware
+
+app.wsgi_app = WiqaWSGIMiddleware(app.wsgi_app, mode="monitor")
+```
+
+**Django** (`wsgi.py`; for `asgi.py` use `WiqaMiddleware` the same way):
+
+```python
+from django.core.wsgi import get_wsgi_application
+from wiqa import WiqaWSGIMiddleware
+
+application = WiqaWSGIMiddleware(get_wsgi_application(), mode="monitor")
+```
+
+Both take exactly the same options as `WiqaMiddleware` below.
+
+That is all. The database guards install themselves for whichever drivers are present (pymongo, Motor, SQLAlchemy, Django). If you use CORS, add Wiqa **before** `CORSMiddleware` so blocked responses still carry CORS headers.
 
 - `monitor`: nothing changes for your users. Each finding is logged on the `wiqa` logger, with the reason and how to fix it.
 - `block`: the request gets `403` before the query reaches the database, even if your code catches exceptions with `try/except Exception`.
@@ -87,12 +106,13 @@ Raw values (passwords, search text) are never logged. No dependencies, no networ
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 58 tests
+.venv/bin/python -m pytest -q            # 68 tests
 ```
 
 ## What it does not do (yet)
 
-- SQL is covered through SQLAlchemy only. Raw `sqlite3`, `psycopg` or `asyncpg` calls are not hooked.
+- SQL is covered through SQLAlchemy and the Django ORM (including `raw()` and `connection.cursor()`). Raw `sqlite3`, `psycopg` or `asyncpg` calls are not hooked.
+- With WSGI (Flask, Django), queries that run while a streaming response is being sent are not checked at the query level.
 - XSS is detected in the **input**. It does not encode your output, so keep escaping in your templates.
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
 - A field that legitimately accepts HTML or regex (a code editor, a rich-text body) will be flagged by the request check. Use `monitor` first and see.
@@ -103,7 +123,8 @@ python -m venv .venv
 ## Roadmap
 
 - **Done in 0.3:** a short end-user message with a reference id, temporary bans for repeat attackers.
-- **Next:** Flask and Django; then SSRF, path traversal and command injection; then IDOR (ownership checks).
+- **Done in 0.4:** Flask, Django and any WSGI app; the Django ORM SQL guard.
+- **Next:** SSRF, path traversal and command injection; then IDOR (ownership checks).
 - **Later:** an optional findings dashboard, WhatsApp alerts, Node.js.
 
 ## Security
@@ -120,7 +141,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 وِقاء طبقة حماية مفتوحة المصدر بتتركّب جوه تطبيقك، مش قدامه. بتشوف الطلب، وبتشوف كمان الـquery اللي الكود بتاعك هيبعتها للداتابيز بالظبط. عشان كده بتفرّق بين "حد حاول" و"الهجمة وصلت فعلًا للداتابيز". وبتشرح كل حاجة بالعربي. وبيانات عملائك عمرها ما بتخرج من سيرفرك.
 
-الريبو ده هو مكتبة بايثون لـ **FastAPI** مع **MongoDB** (pymongo وMotor) و**SQL عن طريق SQLAlchemy**.
+الريبو ده هو مكتبة بايثون لـ **FastAPI وFlask وDjango** مع **MongoDB** (pymongo وMotor) و**SQL عن طريق SQLAlchemy أو الـ ORM بتاع Django**.
 
 ### بتمسك إيه
 
@@ -136,7 +157,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 ### الاستخدام
 
-سطرين: `app.add_middleware(WiqaMiddleware, mode="monitor")`. ابدأ بـ `monitor`: بيسجّل بس، ومش بيغيّر حاجة لمستخدمينك. ولما تطمّن، حوّل لـ `block`. القيم الحساسة زي الباسوردات عمرها ما بتتكتب في اللوج.
+سطرين: `app.add_middleware(WiqaMiddleware, mode="monitor")` في FastAPI، أو `app.wsgi_app = WiqaWSGIMiddleware(app.wsgi_app, mode="monitor")` في Flask، أو `application = WiqaWSGIMiddleware(get_wsgi_application(), mode="monitor")` في Django. ابدأ بـ `monitor`: بيسجّل بس، ومش بيغيّر حاجة لمستخدمينك. ولما تطمّن، حوّل لـ `block`. القيم الحساسة زي الباسوردات عمرها ما بتتكتب في اللوج.
 
 ### اللي لسه مش بتعمله
 
@@ -148,7 +169,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 ### اللي لسه مش بتعمله
 
-SQL عن طريق SQLAlchemy بس. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
+SQL عن طريق SQLAlchemy والـ ORM بتاع Django بس. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
 
 لو لقيت ثغرة في وِقاء نفسها، شوف [SECURITY.md](SECURITY.md).
 
