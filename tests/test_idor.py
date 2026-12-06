@@ -239,3 +239,13 @@ async def test_sqlalchemy_orm_objects():
             assert (await client.get(f"/invoices/{n}", headers={"x-user": ALI})).status_code == 200
         theirs = await client.get("/invoices/9", headers={"x-user": ALI})
     assert theirs.status_code == 403 and theirs.json()["kind"] == "idor"
+
+
+@pytest.mark.asyncio
+async def test_a_rule_in_monitor_only_logs_even_when_the_app_blocks():
+    owned_by("orders", "owner_id", monitor=True)
+    findings: list = []
+    async with _client(_mongo_app(findings, mode="block", ban_after=1)) as client:
+        assert (await client.get("/orders/2000", headers={"x-user": ALI})).status_code == 200
+        assert (await client.get("/orders/1050", headers={"x-user": ALI})).status_code == 200  # no strike, no ban
+    assert [(f.kind, f.detail) for f in findings] == [("idor", "other-owner")]

@@ -197,4 +197,6 @@ async def test_ssrf_is_blocked_in_sync_and_async_code():
 
 def test_options_after_double_dash_are_data():
     assert check_argv(["convert", "--", "--ملاحظة--", "out.png"], _inputs("--ملاحظة--")) == []
-    assert check_argv(["convert", "--ملاحظة--", "out.png"], _inputs("--ملاحظة--"))
+    # Arabic text that starts with dashes is never an option; a real ASCII option before "--" is
+    assert check_argv(["convert", "--ملاحظة--", "out.png"], _inputs("--ملاحظة--")) == []
+    assert check_argv(["convert", "--output=/etc/x", "out.png"], _inputs("--output=/etc/x"))

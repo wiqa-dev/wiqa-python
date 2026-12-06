@@ -34,10 +34,13 @@ PROXY_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "x-real-ip")
 
 def install_guards() -> list[str]:
     """Patch the database layers that are installed. Idempotent; returns what was newly patched."""
-    from . import command_guard, django_guard, path_guard, ssrf_guard  # local: Django is optional and heavy
+    from . import command_guard, django_guard, path_guard, ssrf_guard, unsafe_guard  # local: Django is heavy
 
     return (mongo_guard.install() + sql_guard.install() + django_guard.install()
-            + command_guard.install() + path_guard.install() + ssrf_guard.install())
+            + command_guard.install() + path_guard.install() + ssrf_guard.install() + unsafe_guard.install())
+
+
+LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before that login path locks
 
 
 class Engine:
@@ -56,6 +59,7 @@ class Engine:
         login_limit: int | None = None,
         login_minutes: float = DEFAULT_LOGIN_MINUTES,
         hide_errors: bool = True,
+        trusted_proxies: int = 1,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -70,7 +74,9 @@ class Engine:
         self.client_ip_header = client_ip_header.lower() if client_ip_header else None
         self._proxy_warned = False
         self.logins = ban.BanList(login_limit, login_minutes)
+        self.login_sprays = ban.BanList(login_limit * LOGIN_SPRAY_FACTOR if login_limit else None, login_minutes)
         self.hide_errors = hide_errors
+        self.trusted_proxies = max(1, trusted_proxies)
         self._warned: set[str] = set()
         if guard_queries:
             install_guards()
@@ -80,10 +86,13 @@ class Engine:
     def client_ip(self, headers: Mapping[str, str], peer: str | None) -> str | None:
         """The address to ban and log. headers must have lower-case names."""
         if self.client_ip_header:
-            value = headers.get(self.client_ip_header, "")
-            first = value.split(",")[0].strip()
-            if _valid_ip(first):
-                return first
+            # a list header (X-Forwarded-For) starts with whatever the client typed; each proxy appends the
+            # address it saw, so the trustworthy entry is counted from the right
+            entries = [e.strip() for e in headers.get(self.client_ip_header, "").split(",") if e.strip()]
+            if entries:
+                chosen = entries[-min(self.trusted_proxies, len(entries))]
+                if _valid_ip(chosen):
+                    return chosen
         return peer
 
     def check_proxy_setup(self, headers: Mapping[str, str], peer: str | None) -> None:
@@ -151,23 +160,32 @@ class Engine:
     # ---- login brute force ----
 
     @staticmethod
-    def login_key(ip: str | None, path: str) -> str:
-        return f"{ip} {path}"
+    def login_key(ip: str | None, path: str, account: str = "") -> str:
+        return f"{ip} {path} {account}" if account else f"{ip} {path}"
 
-    def login_locked_seconds(self, ip: str | None, path: str, login_attempt: bool) -> float:
+    def login_locked_seconds(self, ip: str | None, path: str, login_attempt: bool, account: str = "") -> float:
         if not login_attempt or self.mode != "block":
             return 0.0
-        return self.logins.remaining(ip, self.login_key(ip, path))
+        return max(self.logins.remaining(ip, self.login_key(ip, path, account)),
+                   self.login_sprays.remaining(ip, self.login_key(ip, path)))
 
-    def record_login(self, ip: str | None, path: str, status: int, ref: str) -> None:
-        """A login attempt finished with this status: count failures, forget them after a success."""
-        key = self.login_key(ip, path)
+    def record_login(self, ip: str | None, path: str, status: int, ref: str, account: str = "") -> None:
+        """A login attempt finished with this status.
+
+        Two counts per address and login path: failures for one account (a success on that same account
+        clears them, so a user's typos are forgiven), and all failures whatever the account, never cleared
+        by a success, with a higher limit. An attacker who logs into their own account between guesses at
+        someone else's, or who tries many accounts, is still locked.
+        """
         if 200 <= status < 300:
-            self.logins.forgive(key)
+            if account:
+                self.logins.forgive(self.login_key(ip, path, account))
             return
         if status not in response_guard.LOGIN_FAILURE_STATUS:
             return
-        if self.logins.strike(ip, key):
+        locked = self.logins.strike(ip, self.login_key(ip, path, account))
+        locked = self.login_sprays.strike(ip, self.login_key(ip, path)) or locked
+        if locked:
             action = "login-locked" if self.mode == "block" else "would-lock-login"
             self._log_event(Finding("brute-force", path, action), path, ip, ref)
 
@@ -189,6 +207,10 @@ class Engine:
         self._log_event(Finding("error-leak", path, detail), path, ip, ref)
         return self.mode == "block" and self.hide_errors
 
+    def debug_traceback(self, path: str, ip: str | None, ref: str) -> None:
+        """An exception reached the framework's debug page (Starlette debug=True)."""
+        self._log_event(Finding("error-leak", path, "debug-traceback"), path, ip, ref)
+
     def error_response(self, ref: str) -> tuple[int, list[tuple[str, str]], bytes]:
         return self._json(ERROR_STATUS, {"detail": DEFAULT_ERROR_MESSAGE, "error": "server_error", "reference": ref})
 
@@ -198,6 +220,13 @@ class Engine:
             if key not in self._warned and len(self._warned) < 1_000:
                 self._warned.add(key)
                 self._log_event(Finding("misconfig", path, detail), path, None, "-")
+
+    def notice(self, finding: Finding, path: str, ip: str | None, ref: str) -> None:
+        """A weakness in the app's code: logged once per process per place, never blocked."""
+        key = f"{finding.kind}|{finding.location}|{finding.detail}"
+        if key not in self._warned and len(self._warned) < 1_000:
+            self._warned.add(key)
+            self._log_event(finding, path, ip, ref)
 
     def _log_event(self, finding: Finding, path: str, ip: str | None, ref: str) -> None:
         """Log a finding that is not an attack by this client (no strike)."""

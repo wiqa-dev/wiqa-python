@@ -95,6 +95,27 @@ _TEXT = {
         "fix_ar": "cookie الجلسة لازم HttpOnly وSecure؛ CORS مع credentials لازم يحدد مواقع بعينها مش * ولا null؛ "
                   "وDEBUG لازم يبقى False في production.",
     },
+    "unsafe-deserialization": {
+        "ar": "بيانات جاية من اليوزر اتفكّت بـ {location} ({detail}). ده معناه إن المهاجم يقدر يشغّل أي كود على السيرفر "
+              "بمجرد ما يبعت بيانات متصممة.",
+        "en": "Data from the user was deserialized with {location} ({detail}). An attacker can run any code on the "
+              "server just by sending crafted data.",
+        "fix_ar": "متستخدمش pickle مع أي حاجة جاية من برا، استخدم JSON. وفي YAML استخدم yaml.safe_load بس. "
+                  "ولو محتاج تخزن حاجة في cookie استخدم توقيع (itsdangerous) مع JSON.",
+    },
+    "weak-password-hash": {
+        "ar": "الباسورد اللي اليوزر بعته اتعمله hash بـ {detail}. ده hash سريع، ولو الداتابيز اتسربت الباسوردات هتتكسر في ساعات.",
+        "en": "The password from the request was hashed with {detail}, a fast hash. If the database leaks, "
+              "the passwords are cracked in hours.",
+        "fix_ar": "استخدم bcrypt أو argon2 (passlib أو pwdlib)، أو Django password hashers. "
+                  "ولما اليوزر يدخل صح، اعمل rehash للباسورد القديم بالطريقة الجديدة.",
+    },
+    "jwt-misuse": {
+        "ar": "إعداد JWT خطر ({detail}). المهاجم ممكن يزوّر توكن ويدخل بأي حساب، حتى الأدمن.",
+        "en": "Risky JWT setting ({detail}). An attacker may forge a token and sign in as anyone, admin included.",
+        "fix_ar": "خلّي الـ secret عشوائي وطويل (32 بايت أو أكتر: secrets.token_urlsafe(48)) وفي متغير بيئة، "
+                  "ومتقفلش verify_signature أبدًا، وحدد algorithms=[\"HS256\"] من غير \"none\".",
+    },
     "ssrf": {
         "ar": "رابط أو host جاي من اليوزر خلّى السيرفر يتصل بعنوان داخلي ({detail}). "
               "المهاجم يقدر يوصل لخدمات جوه السيرفر أو الشبكة، أو يسرق مفاتيح السحابة من الـ metadata.",

@@ -25,7 +25,7 @@ from urllib.parse import parse_qsl
 from . import context
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, Engine, install_guards
 from .detect import Finding
-from .response_guard import MAX_INSPECTED_ERROR_BODY, is_https, is_login_attempt
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_https, is_login_attempt, login_account
 
 Scope = dict[str, Any]
 Message = dict[str, Any]
@@ -53,11 +53,12 @@ class WiqaMiddleware:
         login_limit: int | None = None,
         login_minutes: float = DEFAULT_LOGIN_MINUTES,
         hide_errors: bool = True,
+        trusted_proxies: int = 1,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
-                             login_limit, login_minutes, hide_errors)
+                             login_limit, login_minutes, hide_errors, trusted_proxies)
 
     @property
     def mode(self) -> str:
@@ -84,7 +85,8 @@ class WiqaMiddleware:
         query_pairs = _query_pairs(scope)
         receive, body, form_pairs = await _buffer_body(scope, receive, engine.max_body)
         login_attempt = is_login_attempt(body, form_pairs)
-        locked = engine.login_locked_seconds(ip, path, login_attempt)
+        account = login_account(body, form_pairs) if login_attempt else ""
+        locked = engine.login_locked_seconds(ip, path, login_attempt, account)
         if locked:
             await _send(send, *engine.login_locked_response(locked, ref))
             return
@@ -110,6 +112,7 @@ class WiqaMiddleware:
                 engine.report(finding, path, ip, ref)
 
             inputs.report = report
+            inputs.notice = lambda finding: engine.notice(finding, path, ip, ref)
             token = context.activate(inputs)
 
         response = _Response(send, engine, scope, headers, path, ip, ref, inputs)
@@ -122,13 +125,22 @@ class WiqaMiddleware:
             if response.started:
                 raise
             await _send(send, *engine.blocked_response(blocked.finding, ref))
+        except Exception:
+            # Starlette/FastAPI with debug=True render the traceback page outside every middleware, where
+            # Wiqa never sees it. Answer first with a plain 500; the error still goes up to be logged.
+            app = scope.get("app")
+            if not response.started and getattr(app, "debug", False) is True:
+                engine.debug_traceback(path, ip, ref)
+                if engine.mode == "block" and engine.hide_errors:
+                    await _send(send, *engine.error_response(ref))
+            raise
         finally:
             if token is not None:
                 context.deactivate(token)
             if attacked:
                 engine.record_attack(ip, path, ref)
             if login_attempt and response.status:
-                engine.record_login(ip, path, response.status, ref)
+                engine.record_login(ip, path, response.status, ref, account)
 
 
 class _Response:

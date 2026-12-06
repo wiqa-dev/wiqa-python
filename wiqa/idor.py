@@ -25,7 +25,8 @@ from typing import Any, Callable, Iterable
 from . import context
 from .detect import Finding
 
-ID_KEY = re.compile(r"(^|[_\-.])(id|ids|pk|uuid|uid)$|[a-z](Id|Ids|ID|Uuid)$|^(id|ids|pk|uuid)$", re.IGNORECASE)
+# case matters for camelCase (orderId), so "paid", "valid" or "android" are not id fields
+ID_KEY = re.compile(r"(^|[_\-.])(?i:id|ids|pk|uuid|uid)$|[a-z](Id|Ids|ID|IDs|Uuid|UUID)$|^(?i:id|ids|pk|uuid|uid)$")
 MONGO_WRITE_ONE = ("update_one", "replace_one", "delete_one",
                    "find_one_and_update", "find_one_and_replace", "find_one_and_delete")
 MONGO_READ_ONE = ("find_one",)
@@ -35,18 +36,21 @@ MONGO_READ_ONE = ("find_one",)
 class Rule:
     field: str
     shared_if: Callable[[Any], bool] | None = None
+    monitor: bool = False  # log only, even when the middleware blocks: for rolling a new rule out safely
 
 
 _collection_rules: dict[str, Rule] = {}
 
 
-def owned_by(target: Any, field: str = "owner_id", shared_if: Callable[[Any], bool] | None = None) -> None:
+def owned_by(target: Any, field: str = "owner_id", shared_if: Callable[[Any], bool] | None = None,
+             monitor: bool = False) -> None:
     """Declare that records of `target` belong to the user in `field`.
 
     target: a MongoDB collection name ("orders"), a SQLAlchemy mapped class, or a Django model class.
     shared_if: optional record -> bool; True means everyone may open it (a public project, a listing).
+    monitor: only log this rule's findings, even in block mode. Start new rules this way for a week.
     """
-    rule = Rule(field, shared_if)
+    rule = Rule(field, shared_if, monitor)
     if isinstance(target, str):
         _collection_rules[target] = rule
         return
@@ -96,6 +100,17 @@ def check_record(rule: Rule, owner: Any, record: Any, named: bool,
     return [Finding("idor", location, "other-owner")]
 
 
+def emit(rule: Rule, findings: list[Finding], inputs: context.RequestInputs) -> None:
+    for finding in findings:
+        if rule.monitor:
+            key = (finding.kind, finding.location, finding.detail)
+            if key not in inputs.seen:
+                inputs.seen.add(key)
+                inputs.note(finding)  # logged, never blocked, not counted as an attack
+        else:
+            inputs.handle(finding)
+
+
 def is_named(values: Iterable[Any], inputs: context.RequestInputs) -> bool:
     return any(not isinstance(v, (bool, dict, list)) and v is not None and str(v) in inputs.id_values
                for v in values)
@@ -141,14 +156,14 @@ def mongo_before(collection: Any, method: str, spec: Any) -> MongoPlan | None:
     if rule is None:
         return None
     location = f"mongo.{getattr(collection, 'name', '?')}.{method}"
-    fields = _filter_fields(spec)
+    # find_one(some_id) is pymongo shorthand for {"_id": some_id}
+    fields = _filter_fields(spec) if isinstance(spec, dict) else [("_id", spec)]
     owner_values = [v for k, v in fields if k == rule.field]
     if owner_values:
         if all(str(v) in inputs.owners for v in owner_values):
             return None  # the query is scoped to this user: nothing to check
         if is_named(owner_values, inputs):
-            for finding in [Finding("idor", location, "other-owner-filter")]:
-                inputs.handle(finding)
+            emit(rule, [Finding("idor", location, "other-owner-filter")], inputs)
         return None
     named = is_named((v for _, v in fields), inputs)
     if not named:
@@ -160,8 +175,8 @@ def mongo_check_doc(plan: MongoPlan, doc: Any) -> None:
     inputs = context.current()
     if not _checked(inputs) or not isinstance(doc, dict):
         return
-    for finding in check_record(plan.rule, doc.get(plan.rule.field), doc, plan.named, inputs, plan.location):
-        inputs.handle(finding)
+    emit(plan.rule, check_record(plan.rule, doc.get(plan.rule.field), doc, plan.named, inputs, plan.location),
+         inputs)
 
 
 def mongo_projection(plan: MongoPlan) -> dict[str, int] | None:
@@ -179,9 +194,8 @@ def _watch_sqlalchemy(model: Any, rule: Rule) -> None:
             return
         identity = sa_inspect(target).identity or ()
         location = f"sql.{getattr(model, '__tablename__', model.__name__)}"
-        for finding in check_record(rule, getattr(target, rule.field, None), target,
-                                    is_named(identity, inputs), inputs, location):
-            inputs.handle(finding)
+        emit(rule, check_record(rule, getattr(target, rule.field, None), target,
+                                is_named(identity, inputs), inputs, location), inputs)
 
     if not event.contains(model, "load", on_load):
         event.listen(model, "load", on_load)
@@ -201,8 +215,7 @@ def _watch_django(model: Any, rule: Rule) -> None:
         if not _checked(inputs) or instance.pk is None:
             return
         location = f"django.{model._meta.db_table}"
-        for finding in check_record(rule, getattr(instance, rule.field, None), instance,
-                                    is_named([instance.pk], inputs), inputs, location):
-            inputs.handle(finding)
+        emit(rule, check_record(rule, getattr(instance, rule.field, None), instance,
+                                is_named([instance.pk], inputs), inputs, location), inputs)
 
     post_init.connect(on_init, sender=model, weak=False, dispatch_uid=f"wiqa-idor-{model._meta.label}")

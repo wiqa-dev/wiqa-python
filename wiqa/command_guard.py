@@ -9,6 +9,7 @@ itself or one of its options. shlex.quote(user_text) and list arguments with she
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 from typing import Any
@@ -21,6 +22,7 @@ WINDOWS_META = set("&|<>^\n\r%")
 POSIX_OPERATORS = set(";|&()<>\n\r")
 WINDOWS_OPERATORS = set("&|<>\n\r")
 MAX_COMMAND_LEN = 20_000
+_WINDOWS_VARIABLE = re.compile(r"%[^%\s]+%")  # cmd expands %NAME%; a lone % ("50%") is just text
 
 _local = threading.local()
 _original_popen_init = subprocess.Popen.__init__
@@ -117,7 +119,7 @@ def _windows_words(command: str) -> list[Word]:
 
 def _safe_occurrences(words: list[Word], user: str, windows: bool) -> int:
     """How many times the user text sits inside one word as plain data (nothing expands in it)."""
-    active = "%" if windows else "$`"
+    active = ("%" if _WINDOWS_VARIABLE.search(user) else "") if windows else "$`"
     count = 0
     for word in words:
         value = "".join(ch for ch, _ in word)
@@ -141,18 +143,59 @@ def check_shell(command: str, inputs: context.RequestInputs, windows: bool | Non
     if len(command) > MAX_COMMAND_LEN:
         return []
     windows = os.name == "nt" if windows is None else windows
-    meta = WINDOWS_META if windows else POSIX_META
     words: list[Word] | None = None
-    for user in inputs.strings:
-        if not any(ch in meta or ch in "'\"" for ch in user):
-            continue
+    for user in _shell_candidates(inputs, windows):
         raw = command.count(user)
         if raw == 0:
             continue
         words = words if words is not None else (_windows_words(command) if windows else _posix_words(command))
-        if _safe_occurrences(words, user, windows) < raw:
+        if _has_meta(user, windows) and _safe_occurrences(words, user, windows) < raw:
             return [Finding("command-injection", "shell", _describe(user))]
+        if _option_slipped_in(words, user):
+            return [Finding("command-injection", "shell", "option-injection")]
     return []
+
+
+def _has_meta(user: str, windows: bool) -> bool:
+    meta = WINDOWS_META if windows else POSIX_META
+    return any(ch in meta or ch in "'\"" for ch in user)
+
+
+def _option_words(user: str) -> list[str]:
+    return [w for w in user.split() if _looks_like_option(w)]
+
+
+def _shell_candidates(inputs: context.RequestInputs, windows: bool) -> list[str]:
+    """User strings worth looking for in a command, worked out once per request."""
+    return inputs.derived("shell-candidates-win" if windows else "shell-candidates",
+                          lambda strings: [u for u in strings if _has_meta(u, windows) or _option_words(u)])
+
+
+def _option_slipped_in(words: list[Word], user: str) -> bool:
+    """The user's text became an option of the command: "a.png -write /tmp/x" pasted in unquoted."""
+    options = set(_option_words(user))
+    if not options:
+        return False
+    for word in words:
+        value = "".join(ch for ch, _ in word)
+        if value == "--":
+            return False  # end of options
+        if value in options:
+            return True
+    return False
+
+
+def check_cmd_list(argv: list[str], inputs: context.RequestInputs) -> list[Finding]:
+    """Windows, a list with shell=True: Python joins it into one cmd.exe line with list2cmdline.
+
+    list2cmdline escapes a " as \", which cmd.exe does not understand, so a user's quote next to & | < >
+    ends the quoting even though the raw text no longer appears in the joined line.
+    """
+    for arg in argv:
+        for user in _shell_candidates(inputs, True):
+            if user in arg and '"' in user and any(ch in WINDOWS_META for ch in user):
+                return [Finding("command-injection", "shell", "quote-breakout")]
+    return check_shell(subprocess.list2cmdline(argv), inputs, windows=True)
 
 
 def check_argv(argv: list[str], inputs: context.RequestInputs) -> list[Finding]:
@@ -160,7 +203,7 @@ def check_argv(argv: list[str], inputs: context.RequestInputs) -> list[Finding]:
 
     The program name itself is not checked: a user searching for "git" while the app runs git is normal.
     """
-    user_options = {s for s in inputs.strings if _looks_like_option(s)}
+    user_options = inputs.derived("user-options", lambda strings: {s for s in strings if _looks_like_option(s)})
     for arg in argv[1:]:
         if arg == "--":
             break  # end of options: everything after it is data, whatever it starts with
@@ -169,8 +212,12 @@ def check_argv(argv: list[str], inputs: context.RequestInputs) -> list[Finding]:
     return []
 
 
+_OPTION = re.compile(r"^--?[A-Za-z][A-Za-z0-9_.\-]*(=.*)?$", re.DOTALL)
+
+
 def _looks_like_option(value: str) -> bool:
-    return len(value) > 1 and value[0] == "-" and (value[1].isalpha() or value[1] == "-")
+    """-o, --upload-pack=x. Options are ASCII: an Arabic aside like "-ببساطة-" or a bare "--" is not one."""
+    return bool(_OPTION.match(value))
 
 
 def _describe(user: str) -> str:
@@ -195,7 +242,11 @@ def _check(args: Any, shell: bool) -> None:
             findings = check_shell(args, inputs) if shell or os.name == "nt" else check_argv([args], inputs)
         else:
             argv = [os.fsdecode(a) if isinstance(a, (bytes, os.PathLike)) else str(a) for a in args]
-            findings = check_shell(argv[0], inputs) if shell and argv else check_argv(argv, inputs)
+            if shell and argv:
+                # POSIX runs argv[0] as the script; Windows joins the whole list into one cmd.exe line
+                findings = (check_cmd_list(argv, inputs) if os.name == "nt" else check_shell(argv[0], inputs))
+            else:
+                findings = check_argv(argv, inputs)
     finally:
         _local.busy = False
     for finding in findings:

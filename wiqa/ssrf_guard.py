@@ -29,6 +29,7 @@ _IP_LIKE = re.compile(r"^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$", re
 _local = threading.local()
 _original_getaddrinfo = socket.getaddrinfo
 _original_loop_getaddrinfo = asyncio.base_events.BaseEventLoop.getaddrinfo
+_original_create_connection = asyncio.base_events.BaseEventLoop.create_connection
 
 
 def _clean(host: str) -> str:
@@ -56,6 +57,15 @@ def user_hosts(strings: Iterable[str]) -> set[str]:
         if _is_ip(host) or _IP_LIKE.match(host) or "." in host:
             hosts.add(host)
     return hosts
+
+
+def request_hosts(inputs: context.RequestInputs) -> set[str]:
+    """Hosts the user chose: not from Referer/User-Agent, and never the app's own host name."""
+    def build(strings: list[str]) -> set[str]:
+        hosts = user_hosts(v for v in strings if v not in inputs.header_values)
+        hosts.discard(inputs.own_host)
+        return hosts
+    return inputs.derived("user_hosts", build)
 
 
 def _is_ip(value: str) -> bool:
@@ -94,7 +104,7 @@ def check(host: Any, results: Iterable[Any], inputs: context.RequestInputs) -> l
         host = host.decode("idna", errors="replace")
     if not isinstance(host, str):
         return []
-    if _clean(host) not in inputs.derived("user_hosts", user_hosts):
+    if _clean(host) not in request_hosts(inputs):
         return []
     for result in results:
         try:
@@ -133,10 +143,19 @@ async def _loop_getaddrinfo(self: Any, host: Any, *args: Any, **kwargs: Any) -> 
     return results
 
 
+async def _create_connection(self: Any, protocol_factory: Any, host: Any = None, port: Any = None,
+                             *args: Any, **kwargs: Any) -> Any:
+    # asyncio, anyio (httpx async) and aiohttp skip getaddrinfo when the host is already an IP address
+    if isinstance(host, str) and _is_ip(_clean(host)):
+        _report(host, [(None, None, None, None, (_clean(host), port))])
+    return await _original_create_connection(self, protocol_factory, host, port, *args, **kwargs)
+
+
 def install() -> list[str]:
     if getattr(socket.getaddrinfo, "_wiqa", False):
         return []
     _getaddrinfo._wiqa = True  # type: ignore[attr-defined]
     socket.getaddrinfo = _getaddrinfo
     asyncio.base_events.BaseEventLoop.getaddrinfo = _loop_getaddrinfo  # type: ignore[method-assign]
-    return ["socket.getaddrinfo", "asyncio getaddrinfo"]
+    asyncio.base_events.BaseEventLoop.create_connection = _create_connection  # type: ignore[method-assign]
+    return ["socket.getaddrinfo", "asyncio getaddrinfo", "asyncio create_connection"]

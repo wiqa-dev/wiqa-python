@@ -10,7 +10,7 @@ Wiqa is an open-source security layer that runs *inside* your app, not in front 
 
 This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy or the Django ORM**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.7). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.8). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -27,6 +27,9 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 | IDOR (opt-in) | `GET /orders/2001` while logged in as someone else | Reads or changes other users' records |
 | Login brute force (opt-in) | Thousands of passwords against `/login` | Takes over accounts with weak passwords |
 | Error leaks | A 500 page with a traceback or `DEBUG = True` | Shows file paths, queries, sometimes secrets |
+| Unsafe deserialization | A pickled object in a cookie, `yaml.load` of user text | Runs the attacker's code on your server |
+| Weak password hashing (warning) | `md5(password)` | A leaked database is cracked in hours |
+| JWT misuse (warning) | `"secret"` as the key, `verify_signature: False`, `alg: none` | Forged tokens, sign in as anyone |
 
 ## How it decides (and why Arabic text is safe)
 
@@ -95,6 +98,7 @@ app.add_middleware(
     ban_after=5,                          # 5 attacking requests within ban_minutes -> banned
     ban_minutes=15,                       # default 15
     client_ip_header="cf-connecting-ip",  # behind Cloudflare. nginx: "x-real-ip" or "x-forwarded-for"
+    # trusted_proxies=1,  # X-Forwarded-For is read from the right: how many proxies of yours add to it
 )
 ```
 
@@ -121,15 +125,21 @@ async def current_user(...):                        # your existing auth depende
 
 A request is flagged only when **the user named the record** (its id is in the URL path or in an id-like field such as `order_id`), the record came back from the database, and **its owner is someone else**. The order of ids is never a signal: a user opening their own orders 1050, 1051 … 1056 is never stopped, while one walking through other users' ids is, and with `ban_after` gets banned. Shared records (`also=`), admins and `shared_if` never fire, and requests without `set_user` are not checked. On MongoDB, `update_one`/`delete_one` on someone else's record are stopped before they run (one extra lookup of the owner field).
 
+New rule on a live app? Start it with `owned_by("orders", "owner_id", monitor=True)`: that rule only logs, even when the middleware is in `block`, so you can check a week of logs before enforcing it.
+
 ### Login brute force, error pages and settings
 
 ```python
 app.add_middleware(WiqaMiddleware, mode="block", login_limit=5, login_minutes=15)
 ```
 
-- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) from one address, that login endpoint answers `429` for that address for `login_minutes`. A success resets the count. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default.
+- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) on one account from one address, that login endpoint answers `429` for that address for `login_minutes`. A success on that same account clears its count (typos are forgiven); logging into your own account does not clear guesses at someone else's, and 4× `login_limit` failures across any accounts lock the address too. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default.
 - `hide_errors` (on by default): in `block`, a 5xx page that shows a traceback, a debug page or a database error name is replaced with a short message and a `reference`; the original is logged. Clean error responses pass untouched. In `monitor` it is only logged.
 - Settings, warned once per process in the log: a session cookie without `HttpOnly` (or without `Secure` over HTTPS), CORS that sends credentials to `*` or `null`, and `DEBUG` left on.
+
+### Code weaknesses it points out
+
+These are about how the code is written, not about one request, so they are logged once per process and never block: a password from the request hashed with `md5`/`sha1`; a JWT HMAC secret that is short or well known; `jwt.decode` with the signature check off or `"none"` allowed (PyJWT and python-jose). Loading user data with `pickle.loads`, `yaml.unsafe_load` or `yaml.load` with `Loader`/`UnsafeLoader` is an attack (`safe_load` and `full_load` cannot run code and pass), so it is blocked in `block` mode before the data is loaded.
 
 Raw values (passwords, search text) are never logged. No dependencies, no network calls, no telemetry.
 
@@ -141,7 +151,7 @@ Raw values (passwords, search text) are never logged. No dependencies, no networ
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 123 tests
+.venv/bin/python -m pytest -q            # 143 tests
 ```
 
 ## What it does not do (yet)
@@ -151,7 +161,7 @@ python -m venv .venv
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
 - IDOR: MongoDB `find()` cursors by id, SQLAlchemy bulk `update()`/`delete()` statements and raw SQL are not checked yet; `find_one`, ORM objects and Django models are.
-- SSRF: the host the user sent is checked after DNS. A public URL that **redirects** to an internal address is not caught yet: turn redirects off (`follow_redirects=False`) for user URLs. `uvloop` resolution is not hooked.
+- SSRF: the host the user sent is checked after DNS. A public URL that **redirects** to an internal address is not caught yet: turn redirects off (`follow_redirects=False`) for user URLs. `uvloop` resolution is not hooked. Hosts in `Referer`/`User-Agent` and the request's own `Host` are never treated as user-chosen. IDOR checks `find_one` and single-document writes, not `find()` lists or aggregations.
 - XSS is detected in the **input**. It does not encode your output, so keep escaping in your templates.
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
 - A field that legitimately accepts HTML or regex (a code editor, a rich-text body) will be flagged by the request check. Use `monitor` first and see.
@@ -166,7 +176,8 @@ python -m venv .venv
 - **Done in 0.5:** command injection, path traversal and SSRF, checked at the call itself.
 - **Done in 0.6:** IDOR through ownership rules.
 - **Done in 0.7:** login brute force, leaked error pages, cookie/CORS/DEBUG warnings.
-- **Next:** unsafe deserialization (pickle/yaml), weak password hashing, unsafe JWT settings.
+- **Done in 0.8:** unsafe deserialization, weak password hashing, JWT misuse.
+- **Next:** real-world runs, an optional dashboard, WhatsApp alerts, Node.js.
 - **Later:** an optional findings dashboard, WhatsApp alerts, Node.js.
 
 ## Security
@@ -197,6 +208,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 - **SSRF**، يعني رابط من اليوزر يخلّي السيرفر يكلّم حاجة داخلية زي `169.254.169.254` أو `localhost`.
 - **IDOR**، يعني يوزر يغيّر الرقم في الرابط ويفتح طلب أو فاتورة بتاعة حد تاني. ده بيشتغل لما تقول للمكتبة مين اليوزر (`set_user`) وإيه اللي ليه صاحب (`owned_by`). واللي بيفتح حاجاته هو بالترتيب عمره ما بيتمنع.
 - **تخمين الباسورد** (`login_limit`)، وصفحات الخطأ اللي بتطلّع أسرار الكود، وإعدادات خطر زي cookie من غير HttpOnly أو DEBUG شغال.
+- **pickle أو yaml** على بيانات جاية من اليوزر (بتتمنع)، و**باسورد متخزن بـ md5**، و**JWT بـ secret ضعيف أو من غير تحقق من التوقيع** (تحذير في اللوج).
 
 ### هل هتمنع العربي؟
 
@@ -212,7 +224,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 في `block` المستخدم بيشوف رسالة قصيرة في `detail` ورقم مرجع (`reference`)، والشرح والحل بيفضلوا في اللوج بس. تقدر تغيّر الرسالة بـ `block_message="..."`.
 
-ولو عايز تحظر اللي بيكرر الهجوم: `ban_after=5, ban_minutes=15`. ولو السيرفر ورا Cloudflare أو nginx لازم تحط `client_ip_header="cf-connecting-ip"` (أو `x-real-ip`)، وإلا كل الناس هتبان جاية من نفس العنوان. في `monitor` مفيش حظر، بس اللوج بيقولك `would-ban`.
+ولو عايز تحظر اللي بيكرر الهجوم: `ban_after=5, ban_minutes=15`. ولو السيرفر ورا Cloudflare أو nginx لازم تحط `client_ip_header="cf-connecting-ip"` (أو `x-real-ip`، ولو `x-forwarded-for` بيتقري من اليمين)، وإلا كل الناس هتبان جاية من نفس العنوان. في `monitor` مفيش حظر، بس اللوج بيقولك `would-ban`.
 
 ### اللي لسه مش بتعمله
 

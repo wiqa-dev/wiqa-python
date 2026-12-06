@@ -25,7 +25,7 @@ from urllib.parse import parse_qsl
 from . import context
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, Engine
 from .detect import Finding
-from .response_guard import is_https, is_login_attempt
+from .response_guard import is_https, is_login_attempt, login_account
 
 __all__ = ["WiqaWSGIMiddleware"]
 
@@ -53,11 +53,12 @@ class WiqaWSGIMiddleware:
         login_limit: int | None = None,
         login_minutes: float = DEFAULT_LOGIN_MINUTES,
         hide_errors: bool = True,
+        trusted_proxies: int = 1,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
-                             login_limit, login_minutes, hide_errors)
+                             login_limit, login_minutes, hide_errors, trusted_proxies)
 
     @property
     def mode(self) -> str:
@@ -79,7 +80,8 @@ class WiqaWSGIMiddleware:
         query_pairs = parse_qsl(_text(environ.get("QUERY_STRING", "")), keep_blank_values=True)
         body, form_pairs = _buffer_body(environ, engine.max_body)
         login_attempt = is_login_attempt(body, form_pairs)
-        locked = engine.login_locked_seconds(ip, path, login_attempt)
+        account = login_account(body, form_pairs) if login_attempt else ""
+        locked = engine.login_locked_seconds(ip, path, login_attempt, account)
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
@@ -104,6 +106,7 @@ class WiqaWSGIMiddleware:
                 engine.report(finding, path, ip, ref)
 
             inputs.report = report
+            inputs.notice = lambda finding: engine.notice(finding, path, ip, ref)
             token = context.activate(inputs)
 
         held = _HeldResponse(start_response)
@@ -137,7 +140,7 @@ class WiqaWSGIMiddleware:
             if attacked:
                 engine.record_attack(ip, path, ref)
             if login_attempt and status:
-                engine.record_login(ip, path, status, ref)
+                engine.record_login(ip, path, status, ref, account)
 
 
 class _HeldResponse:
@@ -148,6 +151,7 @@ class _HeldResponse:
         self._args: tuple | None = None
         self._passthrough = False  # the app starts its response lazily, during iteration
         self.sent = False
+        self._server_write: Callable[[bytes], Any] | None = None
 
     @property
     def status(self) -> int:
@@ -177,11 +181,12 @@ class _HeldResponse:
         if self._args is None:
             self._passthrough = True
             return lambda data: None
-        if self.sent:
-            return lambda data: None
-        self.sent = True
-        status, headers, exc_info = self._args
-        return self._start_response(status, headers, exc_info) if exc_info else self._start_response(status, headers)
+        if self._server_write is None:
+            self.sent = True
+            status, headers, exc_info = self._args
+            self._server_write = (self._start_response(status, headers, exc_info) if exc_info
+                                  else self._start_response(status, headers))
+        return self._server_write
 
 
 def _headers(environ: Environ) -> dict[str, str]:

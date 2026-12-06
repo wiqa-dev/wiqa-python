@@ -19,6 +19,7 @@ MAX_STRING_LEN = 10_000
 MAX_OPERATOR_VALUES = 200
 MAX_DEPTH = 32
 MAX_ID_VALUES = 500
+MAX_COOKIES = 50
 TRACKED_HEADERS = (b"user-agent", b"referer")
 
 
@@ -49,6 +50,18 @@ class RequestInputs:
     user_set: bool = False
     admin: bool = False
     owners: frozenset[str] = frozenset()
+    # password-like field values and cookie values: only compared in memory, never logged
+    secrets: list[str] = field(default_factory=list)
+    cookies: list[str] = field(default_factory=list)
+    # header values (Referer, User-Agent) and the request's own host: never a user-chosen SSRF target
+    header_values: set[str] = field(default_factory=set)
+    own_host: str = ""
+    # weaknesses in the app's code (weak hashing, JWT misuse): logged, never blocked, not an attack
+    notice: Callable[[Finding], None] | None = None
+
+    def note(self, finding: Finding) -> None:
+        if self.notice is not None:
+            self.notice(finding)
 
     def derived(self, key: str, build: Callable[[list[str]], Any]) -> Any:
         if key not in self.cache:
@@ -103,11 +116,16 @@ def collect(
         add(value)
         if _is_id_key(key) and value and len(ids) < MAX_ID_VALUES:
             ids.add(value)
+        if value and _is_secret_key(key):
+            inputs.secrets.append(value)
         operator = _bracket_operator(key)
         if operator:
             _add_operator(inputs, {operator: value})
     _walk(body, add, inputs, 0)
     _collect_ids(body, ids, False, 0)
+    if isinstance(body, dict):
+        inputs.secrets.extend(v for k, v in body.items() if isinstance(k, str) and isinstance(v, str) and v
+                              and _is_secret_key(k))
     for segment in path.split("/"):
         add(unquote(segment))
         if segment and len(ids) < MAX_ID_VALUES:
@@ -115,9 +133,30 @@ def collect(
     for name, value in headers:
         if name.lower() in TRACKED_HEADERS:
             add(value.decode("latin-1"))
+            inputs.header_values.add(value.decode("latin-1")[:MAX_STRING_LEN])
+        elif name.lower() == b"host":
+            inputs.own_host = value.decode("latin-1").rsplit(":", 1)[0].strip("[]").lower()
+        elif name.lower() == b"cookie":
+            inputs.cookies.extend(_cookie_values(value.decode("latin-1")))
 
     inputs.strings = list(strings)
     return inputs
+
+
+def _is_secret_key(key: str) -> bool:
+    from .response_guard import SECRET_KEY
+
+    return bool(SECRET_KEY.search(key))
+
+
+def _cookie_values(header: str) -> list[str]:
+    values = []
+    for part in header.split(";")[:MAX_COOKIES]:
+        if "=" in part:
+            value = unquote(part.split("=", 1)[1].strip().strip('"'))
+            if value:
+                values.append(value[:MAX_STRING_LEN])
+    return values
 
 
 def _is_id_key(key: str) -> bool:

@@ -13,6 +13,7 @@ Pure functions; the middlewares feed them the request and the response, core.Eng
 from __future__ import annotations
 
 import re
+import sys
 from typing import Any, Iterable, Mapping
 
 SECRET_KEY = re.compile(r"(^|[_\-.])(pass(word)?|passwd|pwd|otp|pin|passcode)$|^(pass(word)?|passwd|pwd|otp|pin)$|[a-z]Password$",
@@ -36,6 +37,19 @@ def is_login_attempt(body: Any, form_pairs: Iterable[tuple[str, str]]) -> bool:
     if isinstance(body, dict):
         return any(isinstance(k, str) and SECRET_KEY.search(k) and v not in (None, "") for k, v in body.items())
     return False
+
+
+ACCOUNT_KEY = re.compile(r"^(e?-?mail|user(_?name)?|login|phone|mobile|account|identifier|national_?id)$",
+                         re.IGNORECASE)
+
+
+def login_account(body: Any, form_pairs: Iterable[tuple[str, str]]) -> str:
+    """The account a login attempt names (email, username, phone), lower-cased; "" when there is none."""
+    pairs = list(form_pairs) + (list(body.items()) if isinstance(body, dict) else [])
+    for key, value in pairs:
+        if isinstance(key, str) and isinstance(value, (str, int)) and ACCOUNT_KEY.match(key) and str(value):
+            return str(value).strip().lower()[:200]
+    return ""
 
 
 def leak_detail(body: bytes) -> str | None:
@@ -84,10 +98,10 @@ def is_https(scheme: str, headers: Mapping[str, str]) -> bool:
 def debug_warnings(app: Any = None) -> list[tuple[str, str]]:
     """DEBUG switched on in Django, Starlette/FastAPI or Flask."""
     found: list[tuple[str, str]] = []
+    django_conf = sys.modules.get("django.conf")  # only when the app uses Django: no import per response
     try:
-        from django.conf import settings
-
-        if settings.configured and getattr(settings, "DEBUG", False):
+        settings = getattr(django_conf, "settings", None)
+        if settings is not None and settings.configured and getattr(settings, "DEBUG", False):
             found.append(("debug-django", "django-debug-true"))
     except Exception:  # Django not installed or not configured
         pass
