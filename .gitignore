@@ -8,3 +8,6 @@ build/
 
 # Internal notes (not published)
 شرح-المكتبة.md
+
+# Downloaded benchmark corpora (licensed separately, not redistributed)
+bench/data/
