@@ -37,6 +37,10 @@ class RequestInputs:
     path: str = ""
     report: Callable[[Finding], None] | None = None
     seen: set[tuple[str, str, str]] = field(default_factory=set)
+    # First finding that stopped a query in block mode. Kept here as well as raised, because frameworks
+    # (Flask, Django) and app code (try/except Exception) often turn the exception into a 500; the
+    # middleware sees this and sends the 403 instead.
+    blocked: Finding | None = None
 
     def handle(self, finding: Finding) -> None:
         """Report a database-level finding once per request; raise in block mode."""
@@ -46,6 +50,8 @@ class RequestInputs:
             if self.report is not None:
                 self.report(finding)
         if self.mode == "block":
+            if self.blocked is None:
+                self.blocked = finding
             raise WiqaBlocked(finding)
 
 

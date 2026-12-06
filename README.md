@@ -10,7 +10,7 @@ Wiqa is an open-source security layer that runs *inside* your app, not in front 
 
 This repository is the Python library for **FastAPI / Starlette**, with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.2). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.3). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -47,10 +47,35 @@ app.add_middleware(WiqaMiddleware, mode="monitor")  # log only. Switch to "block
 
 That is all. The database guards install themselves for whichever drivers are present (pymongo, Motor, SQLAlchemy). If you use CORS, add Wiqa **before** `CORSMiddleware` so blocked responses still carry CORS headers.
 
-- `monitor`: nothing changes for your users. Each finding is logged on the `wiqa` logger.
-- `block`: the request gets `403` with a JSON body (`error: "blocked_by_wiqa"`, `kind`, `message_ar`, `message_en`), before the query reaches the database.
+- `monitor`: nothing changes for your users. Each finding is logged on the `wiqa` logger, with the reason and how to fix it.
+- `block`: the request gets `403` before the query reaches the database, even if your code catches exceptions with `try/except Exception`.
 - `on_finding=callback`: called as `callback(finding, path)` for each finding, to send it to your own alerts.
 - `guard_queries=False`: request checks only.
+
+### What a blocked user sees
+
+```json
+{"detail": "تم رفض الطلب لأسباب أمنية. / Request blocked for security reasons.",
+ "error": "blocked_by_wiqa", "kind": "xss", "reference": "9f3a1c2e"}
+```
+
+`detail` is what FastAPI frontends already show, so most apps display it with no change. The explanation and the fix stay in your logs; the user only gets a `reference` that matches the log line (`ref=9f3a1c2e`), so support can find the exact event. Change the text with `block_message="..."`.
+
+### Temporary bans for repeat attackers (optional)
+
+```python
+app.add_middleware(
+    WiqaMiddleware,
+    mode="block",
+    ban_after=5,                          # 5 attacking requests within ban_minutes -> banned
+    ban_minutes=15,                       # default 15
+    client_ip_header="cf-connecting-ip",  # behind Cloudflare. nginx: "x-real-ip" or "x-forwarded-for"
+)
+```
+
+Off by default (`ban_after=None`). A banned client gets `403` with `error: "banned_by_wiqa"` and a `Retry-After` header. In `monitor` mode nobody is banned; the log says `would-ban` instead, so you can pick a threshold safely.
+
+Behind a proxy every request seems to come from the proxy, so **set `client_ip_header`** or one attacker could get everyone banned. Wiqa logs a warning if bans are on and it sees a proxy without that setting, and it never bans loopback addresses. Set it only when a proxy you control rewrites that header, or users could fake it. Bans live in memory per process: with several workers each keeps its own count, and a restart clears them.
 
 Raw values (passwords, search text) are never logged. No dependencies, no network calls, no telemetry.
 
@@ -62,7 +87,7 @@ Raw values (passwords, search text) are never logged. No dependencies, no networ
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 46 tests
+.venv/bin/python -m pytest -q            # 58 tests
 ```
 
 ## What it does not do (yet)
@@ -72,13 +97,14 @@ python -m venv .venv
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
 - A field that legitimately accepts HTML or regex (a code editor, a rich-text body) will be flagged by the request check. Use `monitor` first and see.
 - The ReDoS check looks for nested quantifiers. It is a heuristic, not a full regex analyser.
-- No IP blocking or rate limiting yet.
+- Bans are per process and in memory. There is no general rate limiting.
 - It is not a replacement for fixing the code: type your Pydantic fields as `str`, use `re.escape()` on user text, and bind SQL parameters.
 
 ## Roadmap
 
-- **Next:** a short end-user message and temporary blocking for repeat attackers, a findings dashboard, WhatsApp alerts.
-- **Later:** one fast engine for every language (Node.js, Django and more), an Arabic/English security report.
+- **Done in 0.3:** a short end-user message with a reference id, temporary bans for repeat attackers.
+- **Next:** Flask and Django; then SSRF, path traversal and command injection; then IDOR (ownership checks).
+- **Later:** an optional findings dashboard, WhatsApp alerts, Node.js.
 
 ## Security
 
@@ -114,7 +140,15 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 ### اللي لسه مش بتعمله
 
-SQL عن طريق SQLAlchemy بس. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. ولسه مفيش حظر للـIP. وهي مش بديل إنك تصلّح الكود.
+### الرسالة والحظر
+
+في `block` المستخدم بيشوف رسالة قصيرة في `detail` ورقم مرجع (`reference`)، والشرح والحل بيفضلوا في اللوج بس. تقدر تغيّر الرسالة بـ `block_message="..."`.
+
+ولو عايز تحظر اللي بيكرر الهجوم: `ban_after=5, ban_minutes=15`. ولو السيرفر ورا Cloudflare أو nginx لازم تحط `client_ip_header="cf-connecting-ip"` (أو `x-real-ip`)، وإلا كل الناس هتبان جاية من نفس العنوان. في `monitor` مفيش حظر، بس اللوج بيقولك `would-ban`.
+
+### اللي لسه مش بتعمله
+
+SQL عن طريق SQLAlchemy بس. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
 
 لو لقيت ثغرة في وِقاء نفسها، شوف [SECURITY.md](SECURITY.md).
 
