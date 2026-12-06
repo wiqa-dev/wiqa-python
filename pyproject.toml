@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wiqa"
+version = "0.1.0"
+description = "In-app security layer for FastAPI + MongoDB: stops NoSQL injection and ReDoS, explains attacks in Arabic and English"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Wiqa", email = "wiqa@shift-agency.net" }]
+keywords = ["security", "fastapi", "starlette", "mongodb", "nosql-injection", "redos", "middleware", "arabic"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: FastAPI",
+  "Intended Audience :: Developers",
+  "Natural Language :: Arabic",
+  "Natural Language :: English",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["fastapi>=0.110", "httpx>=0.27", "mongomock-motor>=0.0.36", "pytest>=8", "pytest-asyncio>=1.0"]
+
+[project.urls]
+Homepage = "https://wiqa.shift-agency.net"
+Source = "https://github.com/wiqa-dev/wiqa-python"
+Issues = "https://github.com/wiqa-dev/wiqa-python/issues"
+Security = "https://github.com/wiqa-dev/wiqa-python/security/policy"
+
+[tool.setuptools]
+packages = ["wiqa"]
