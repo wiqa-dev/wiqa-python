@@ -18,7 +18,10 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from wiqa import context, mongo_guard, sql_guard
+import shlex
+import socket
+
+from wiqa import command_guard, context, mongo_guard, path_guard, sql_guard, ssrf_guard
 from wiqa.detect import scan_form, scan_json, scan_query
 
 HERE = Path(__file__).parent
@@ -50,6 +53,18 @@ def findings_for(text: str) -> list[tuple[str, str]]:
                     f"SELECT * FROM items WHERE name = '{escaped}'",
                     f"SELECT * FROM items WHERE name LIKE '%{escaped}%'"):
             out += [(f.kind, "sql") for f in sql_guard.check(sql, inputs, dialect)]
+
+    # the 0.5 guards, with the text used the way a correctly written app uses it
+    for windows in (False, True):
+        quoted = shlex.quote(text) if not windows else '"' + text.replace('"', '""') + '"'
+        if windows and any(ch in text for ch in '"%'):
+            continue  # cmd.exe has no safe quoting for these; apps must not use shell=True there
+        out += [(f.kind, "command") for f in command_guard.check_shell(f"convert {quoted} out.png", inputs, windows)]
+    out += [(f.kind, "command") for f in command_guard.check_argv(["convert", "--", text, "out.png"], inputs)]
+    safe_name = text.replace("/", "_").replace("\\", "_")
+    out += [(f.kind, "path") for f in path_guard.check(f"uploads/{safe_name}.txt", inputs)]
+    public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
+    out += [(f.kind, "ssrf") for f in ssrf_guard.check(text, public, inputs)]
     return out
 
 

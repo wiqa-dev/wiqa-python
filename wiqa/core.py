@@ -28,9 +28,10 @@ PROXY_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "x-real-ip")
 
 def install_guards() -> list[str]:
     """Patch the database layers that are installed. Idempotent; returns what was newly patched."""
-    from . import django_guard  # local import: Django is optional and heavy
+    from . import command_guard, django_guard, path_guard, ssrf_guard  # local: Django is optional and heavy
 
-    return mongo_guard.install() + sql_guard.install() + django_guard.install()
+    return (mongo_guard.install() + sql_guard.install() + django_guard.install()
+            + command_guard.install() + path_guard.install() + ssrf_guard.install())
 
 
 class Engine:

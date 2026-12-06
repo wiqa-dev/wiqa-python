@@ -47,6 +47,32 @@ _TEXT = {
         "fix_ar": "استخدم parameters بدل f-string: text(\"... WHERE name = :name\") مع {\"name\": value}، "
                   "أو استخدم الـ ORM.",
     },
+    "command-injection": {
+        "ar": "كلام اليوزر غيّر شكل أمر بيتنفذ على السيرفر ({detail}) في {location}. "
+              "المهاجم يقدر يشغّل أي أمر على السيرفر: يقرا ملفات، يمسح، أو ياخد تحكم كامل.",
+        "en": "User input changed the shape of a command run on the server ({detail}) in {location}. "
+              "An attacker can run any command: read files, delete data or take over the server.",
+        "fix_ar": "متستخدمش shell=True ولا os.system مع كلام اليوزر. ابعت الأمر كـ list: "
+                  "subprocess.run([\"convert\", name]) ، ولو لازم shell استخدم shlex.quote(). "
+                  "ولو اليوزر بيبعت اسم ملف حط \"--\" قبله عشان مايتقريش كـ option.",
+    },
+    "path-traversal": {
+        "ar": "كلام اليوزر خلّى مسار ملف يطلع برا الفولدر المسموح ({detail}) في {location}. "
+              "المهاجم يقدر يقرا ملفات زي .env أو /etc/passwd، أو يكتب ويمسح ملفات مش بتاعته.",
+        "en": "User input made a file path leave the intended folder ({detail}) in {location}. "
+              "An attacker can read files such as .env or /etc/passwd, or write and delete files.",
+        "fix_ar": "خد اسم الملف بس: os.path.basename(name)، وبعد ما تبني المسار اتأكد إنه لسه جوه الفولدر: "
+                  "Path(base, name).resolve().is_relative_to(Path(base).resolve()). "
+                  "والأحسن تخزّن الملفات بـ id من عندك مش بالاسم اللي اليوزر بعته.",
+    },
+    "ssrf": {
+        "ar": "رابط أو host جاي من اليوزر خلّى السيرفر يتصل بعنوان داخلي ({detail}). "
+              "المهاجم يقدر يوصل لخدمات جوه السيرفر أو الشبكة، أو يسرق مفاتيح السحابة من الـ metadata.",
+        "en": "A URL or host from the user made the server connect to an internal address ({detail}). "
+              "An attacker can reach internal services or steal cloud credentials from the metadata service.",
+        "fix_ar": "اسمح بس بالـ hosts اللي محتاجها (allowlist)، وارفض أي عنوان داخلي بعد ما الـ DNS يتحل، "
+                  "واقفل الـ redirects في الطلب (follow_redirects=False) أو افحص كل redirect.",
+    },
 }
 
 

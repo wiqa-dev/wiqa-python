@@ -10,7 +10,7 @@ Wiqa is an open-source security layer that runs *inside* your app, not in front 
 
 This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy or the Django ORM**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.4). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.5). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -21,13 +21,16 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 | Regex DoS (ReDoS) | `GET /search?q=(a+)+$` into `$regex` | One request keeps the database busy |
 | SQL injection | `' UNION SELECT password FROM users --` | Reads or changes any table |
 | XSS in input | `<script>…</script>`, `onerror=`, `javascript:` | Runs code in other users' browsers |
+| Command injection | `8.8.8.8; cat /etc/passwd` into `subprocess.run(..., shell=True)` | Runs any command on your server |
+| Path traversal | `../../.env` into `open(os.path.join("uploads", name))` | Reads or deletes files outside the folder |
+| SSRF | `http://169.254.169.254/` into a "fetch this URL" feature | Reaches internal services and cloud keys |
 
 ## How it decides (and why Arabic text is safe)
 
 1. **Request check:** every query-string, form and JSON value is scanned for XSS, ReDoS and MongoDB operators.
-2. **Query check:** Wiqa hooks pymongo/Motor, SQLAlchemy and Django's database connections. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
+2. **Query check:** Wiqa hooks pymongo/Motor, SQLAlchemy and Django's database connections, plus `subprocess`/`os.system`, file opens and outbound name resolution. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
 
-A finding at step 2 is confirmed: the attack reached your database. Parameterized SQL and app-written operators never trigger it, whatever the user typed.
+A finding at step 2 is confirmed: the attack reached your database, a shell command, a file path or an outbound connection. Parameterized SQL and app-written operators never trigger it, whatever the user typed.
 
 **False-positive test:** 84,344 real Arabic texts (Tatoeba in Modern Standard, Egyptian and Moroccan Arabic, 1,040 Arabic Wikipedia articles, 11,967 Arabic names from Wikidata) went through every check. **0 were flagged.** About 36 µs per text for all checks. Reproduce it with `python -m bench.arabic_false_positives`.
 
@@ -106,13 +109,16 @@ Raw values (passwords, search text) are never logged. No dependencies, no networ
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 68 tests
+.venv/bin/python -m pytest -q            # 96 tests
 ```
 
 ## What it does not do (yet)
 
 - SQL is covered through SQLAlchemy and the Django ORM (including `raw()` and `connection.cursor()`). Raw `sqlite3`, `psycopg` or `asyncpg` calls are not hooked.
 - With WSGI (Flask, Django), queries that run while a streaming response is being sent are not checked at the query level.
+- Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
+- Path traversal: only paths built from user input are checked; the app's own paths never fire.
+- SSRF: the host the user sent is checked after DNS. A public URL that **redirects** to an internal address is not caught yet: turn redirects off (`follow_redirects=False`) for user URLs. `uvloop` resolution is not hooked.
 - XSS is detected in the **input**. It does not encode your output, so keep escaping in your templates.
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
 - A field that legitimately accepts HTML or regex (a code editor, a rich-text body) will be flagged by the request check. Use `monitor` first and see.
@@ -124,7 +130,8 @@ python -m venv .venv
 
 - **Done in 0.3:** a short end-user message with a reference id, temporary bans for repeat attackers.
 - **Done in 0.4:** Flask, Django and any WSGI app; the Django ORM SQL guard.
-- **Next:** SSRF, path traversal and command injection; then IDOR (ownership checks).
+- **Done in 0.5:** command injection, path traversal and SSRF, checked at the call itself.
+- **Next:** IDOR (ownership checks), then brute-force and error-leak protection.
 - **Later:** an optional findings dashboard, WhatsApp alerts, Node.js.
 
 ## Security
@@ -150,6 +157,9 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 - **ReDoS**، يعني نص بحث متصمم عشان يوقّف الداتابيز.
 - **SQL injection**، زي `' UNION SELECT ...`.
 - **XSS**، زي `<script>` أو `onerror=` في أي مدخل.
+- **حقن أوامر السيرفر** (command injection)، زي `; cat /etc/passwd` في أمر بيتنفذ بـ `shell=True`.
+- **الخروج من الفولدر** (path traversal)، زي `../../.env` في اسم ملف.
+- **SSRF**، يعني رابط من اليوزر يخلّي السيرفر يكلّم حاجة داخلية زي `169.254.169.254` أو `localhost`.
 
 ### هل هتمنع العربي؟
 
@@ -169,7 +179,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 ### اللي لسه مش بتعمله
 
-SQL عن طريق SQLAlchemy والـ ORM بتاع Django بس. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
+SQL عن طريق SQLAlchemy والـ ORM بتاع Django بس. والـ SSRF مش بيمسك الرابط اللي بيعمل redirect لعنوان داخلي لسه. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
 
 لو لقيت ثغرة في وِقاء نفسها، شوف [SECURITY.md](SECURITY.md).
 

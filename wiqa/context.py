@@ -41,6 +41,13 @@ class RequestInputs:
     # (Flask, Django) and app code (try/except Exception) often turn the exception into a 500; the
     # middleware sees this and sends the 403 instead.
     blocked: Finding | None = None
+    # per-request values the guards derive once from strings (path suspects, user hosts...)
+    cache: dict[str, Any] = field(default_factory=dict)
+
+    def derived(self, key: str, build: Callable[[list[str]], Any]) -> Any:
+        if key not in self.cache:
+            self.cache[key] = build(self.strings)
+        return self.cache[key]
 
     def handle(self, finding: Finding) -> None:
         """Report a database-level finding once per request; raise in block mode."""

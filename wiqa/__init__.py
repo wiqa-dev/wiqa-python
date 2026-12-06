@@ -9,4 +9,4 @@ __all__ = [
     "Finding", "WiqaBlocked", "WiqaMiddleware", "WiqaWSGIMiddleware", "explain", "install_guards",
     "regex_risk", "scan_form", "scan_json", "scan_query", "xss_risk",
 ]
-__version__ = "0.4.0"
+__version__ = "0.5.0"
