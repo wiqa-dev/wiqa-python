@@ -36,7 +36,7 @@ class Token(NamedTuple):
 
 
 def _token_pattern(backslash_escapes: bool) -> re.Pattern[str]:
-    string = r"'(?:[^'\]|\.|'')*(?:'|$)" if backslash_escapes else r"'(?:[^']|'')*(?:'|$)"
+    string = r"'(?:[^'\\]|\\.|'')*(?:'|$)" if backslash_escapes else r"'(?:[^']|'')*(?:'|$)"
     return re.compile(
         rf"""(?P<ws>\s+)
         |(?P<comment>--[^\n]*|\#[^\n]*|/\*.*?(?:\*/|$))

@@ -272,3 +272,17 @@ async def test_escaped_search_never_reaches_the_query_guard() -> None:
         await client.get("/escaped", params={"q": "(a+)+$"})
     # the request-level scan still reports the suspicious value, but no query used it as a regex
     assert not [f for f in findings if f.location.startswith("mongo.")]
+
+
+def test_mysql_string_literals_are_tokenized_with_backslash_escapes() -> None:
+    from wiqa.sql_guard import check, tokenize
+
+    sql = r"SELECT * FROM u WHERE n = 'it\'s ok' AND x = 1"  # MySQL escapes a quote with a backslash
+    tokens = [(t.kind, sql[t.start:t.end]) for t in tokenize(sql, "mysql") if t.kind != "ws"]
+    assert ("string", r"'it\'s ok'") in tokens
+    assert ("op", "=") in tokens and ("word", "AND") in tokens
+
+    safe = RequestInputs(strings=["محمد - الدور 2"])
+    assert check("SELECT * FROM u WHERE n = 'محمد - الدور 2'", safe, "mysql") == []
+    attack = RequestInputs(strings=["x' OR 1=1 -- "])
+    assert check("SELECT * FROM u WHERE n = 'x' OR 1=1 -- '", attack, "mysql")

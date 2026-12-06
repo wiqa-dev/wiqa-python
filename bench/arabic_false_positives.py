@@ -42,11 +42,14 @@ def findings_for(text: str) -> list[tuple[str, str]]:
     inputs = context.collect([("q", text)], {"name": text}, [], "/search", [])
     for spec in ({"name": text}, {"name": {"$regex": re.escape(text)}}):
         out += [(f.kind, "mongo") for f in mongo_guard.check(spec, inputs, "mongo.items.find")]
-    escaped = text.replace("'", "''")
-    for sql in ("SELECT * FROM items WHERE name = ?",
-                f"SELECT * FROM items WHERE name = '{escaped}'",
-                f"SELECT * FROM items WHERE name LIKE '%{escaped}%'"):
-        out += [(f.kind, "sql") for f in sql_guard.check(sql, inputs, "sqlite")]
+    for dialect in ("sqlite", "postgresql", "mysql"):
+        escaped = text.replace("'", "''")
+        if dialect == "mysql":  # MySQL also treats backslash as an escape inside string literals
+            escaped = escaped.replace("\\", "\\\\")
+        for sql in ("SELECT * FROM items WHERE name = ?",
+                    f"SELECT * FROM items WHERE name = '{escaped}'",
+                    f"SELECT * FROM items WHERE name LIKE '%{escaped}%'"):
+            out += [(f.kind, "sql") for f in sql_guard.check(sql, inputs, dialect)]
     return out
 
 
