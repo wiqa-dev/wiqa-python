@@ -10,7 +10,7 @@ Wiqa is an open-source security layer that runs *inside* your app, not in front 
 
 This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy or the Django ORM**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.6). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.7). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -25,6 +25,8 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 | Path traversal | `../../.env` into `open(os.path.join("uploads", name))` | Reads or deletes files outside the folder |
 | SSRF | `http://169.254.169.254/` into a "fetch this URL" feature | Reaches internal services and cloud keys |
 | IDOR (opt-in) | `GET /orders/2001` while logged in as someone else | Reads or changes other users' records |
+| Login brute force (opt-in) | Thousands of passwords against `/login` | Takes over accounts with weak passwords |
+| Error leaks | A 500 page with a traceback or `DEBUG = True` | Shows file paths, queries, sometimes secrets |
 
 ## How it decides (and why Arabic text is safe)
 
@@ -119,6 +121,16 @@ async def current_user(...):                        # your existing auth depende
 
 A request is flagged only when **the user named the record** (its id is in the URL path or in an id-like field such as `order_id`), the record came back from the database, and **its owner is someone else**. The order of ids is never a signal: a user opening their own orders 1050, 1051 … 1056 is never stopped, while one walking through other users' ids is, and with `ban_after` gets banned. Shared records (`also=`), admins and `shared_if` never fire, and requests without `set_user` are not checked. On MongoDB, `update_one`/`delete_one` on someone else's record are stopped before they run (one extra lookup of the owner field).
 
+### Login brute force, error pages and settings
+
+```python
+app.add_middleware(WiqaMiddleware, mode="block", login_limit=5, login_minutes=15)
+```
+
+- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) from one address, that login endpoint answers `429` for that address for `login_minutes`. A success resets the count. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default.
+- `hide_errors` (on by default): in `block`, a 5xx page that shows a traceback, a debug page or a database error name is replaced with a short message and a `reference`; the original is logged. Clean error responses pass untouched. In `monitor` it is only logged.
+- Settings, warned once per process in the log: a session cookie without `HttpOnly` (or without `Secure` over HTTPS), CORS that sends credentials to `*` or `null`, and `DEBUG` left on.
+
 Raw values (passwords, search text) are never logged. No dependencies, no network calls, no telemetry.
 
 ## Try it yourself (the demo)
@@ -129,7 +141,7 @@ Raw values (passwords, search text) are never logged. No dependencies, no networ
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 109 tests
+.venv/bin/python -m pytest -q            # 123 tests
 ```
 
 ## What it does not do (yet)
@@ -144,7 +156,7 @@ python -m venv .venv
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
 - A field that legitimately accepts HTML or regex (a code editor, a rich-text body) will be flagged by the request check. Use `monitor` first and see.
 - The ReDoS check looks for nested quantifiers. It is a heuristic, not a full regex analyser.
-- Bans are per process and in memory. There is no general rate limiting.
+- Bans and login locks are per process and in memory. There is no general rate limiting.
 - It is not a replacement for fixing the code: type your Pydantic fields as `str`, use `re.escape()` on user text, and bind SQL parameters.
 
 ## Roadmap
@@ -153,7 +165,8 @@ python -m venv .venv
 - **Done in 0.4:** Flask, Django and any WSGI app; the Django ORM SQL guard.
 - **Done in 0.5:** command injection, path traversal and SSRF, checked at the call itself.
 - **Done in 0.6:** IDOR through ownership rules.
-- **Next:** brute-force on login, error leaks, unsafe deserialization, startup misconfiguration warnings.
+- **Done in 0.7:** login brute force, leaked error pages, cookie/CORS/DEBUG warnings.
+- **Next:** unsafe deserialization (pickle/yaml), weak password hashing, unsafe JWT settings.
 - **Later:** an optional findings dashboard, WhatsApp alerts, Node.js.
 
 ## Security
@@ -183,6 +196,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 - **الخروج من الفولدر** (path traversal)، زي `../../.env` في اسم ملف.
 - **SSRF**، يعني رابط من اليوزر يخلّي السيرفر يكلّم حاجة داخلية زي `169.254.169.254` أو `localhost`.
 - **IDOR**، يعني يوزر يغيّر الرقم في الرابط ويفتح طلب أو فاتورة بتاعة حد تاني. ده بيشتغل لما تقول للمكتبة مين اليوزر (`set_user`) وإيه اللي ليه صاحب (`owned_by`). واللي بيفتح حاجاته هو بالترتيب عمره ما بيتمنع.
+- **تخمين الباسورد** (`login_limit`)، وصفحات الخطأ اللي بتطلّع أسرار الكود، وإعدادات خطر زي cookie من غير HttpOnly أو DEBUG شغال.
 
 ### هل هتمنع العربي؟
 

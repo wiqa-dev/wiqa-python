@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wiqa"
-version = "0.6.0"
+version = "0.7.0"
 description = "In-app security layer for FastAPI, Flask and Django: stops NoSQL/SQL/command injection, path traversal, SSRF, ReDoS and XSS where they hit, explains attacks in Arabic and English"
 readme = "README.md"
 requires-python = ">=3.10"

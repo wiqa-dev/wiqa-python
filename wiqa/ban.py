@@ -39,33 +39,43 @@ class BanList:
     def enabled(self) -> bool:
         return self.ban_after > 0
 
-    def remaining(self, ip: str | None) -> float:
-        """Seconds left on this IP's ban, 0 when it is not banned."""
+    def remaining(self, ip: str | None, key: str | None = None) -> float:
+        """Seconds left on this IP's ban (or on key, e.g. "ip path"), 0 when it is not banned."""
         if not self.enabled or not ip:
             return 0.0
         with self._lock:
-            entry = self._entries.get(ip)
+            entry = self._entries.get(key or ip)
             if entry is None:
                 return 0.0
             return max(0.0, entry.banned_until - self._clock())
 
-    def strike(self, ip: str | None) -> bool:
+    def strike(self, ip: str | None, key: str | None = None) -> bool:
         """Count one attacking request. Returns True when this strike starts a ban."""
         if not self.enabled or not bannable(ip):
             return False
+        key = key or ip
         now = self._clock()
         with self._lock:
-            entry = self._entries.get(ip)
+            entry = self._entries.get(key)
             if entry is None or (now - entry.window_start > self.seconds and entry.banned_until <= now):
                 if len(self._entries) >= MAX_TRACKED:
                     self._prune(now)
                 entry = _Entry(strikes=0, window_start=now)
-                self._entries[ip] = entry
+                self._entries[key] = entry
             entry.strikes += 1
             if entry.strikes >= self.ban_after and entry.banned_until <= now:
                 entry.banned_until = now + self.seconds
                 return True
             return False
+
+    def forgive(self, key: str | None) -> None:
+        """Forget the count for key unless it is banned (a successful login after a typo)."""
+        if not key:
+            return
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.banned_until <= self._clock():
+                del self._entries[key]
 
     def _prune(self, now: float) -> None:
         expired = [ip for ip, e in self._entries.items()

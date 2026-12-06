@@ -73,6 +73,28 @@ _TEXT = {
         "fix_ar": "ضيف صاحب السجل في الـ query نفسها: find_one({\"_id\": id, \"owner_id\": user.id}) "
                   "أو .filter(id=id, owner=request.user)، وارجع 404 لو مالقيتوش.",
     },
+    "brute-force": {
+        "ar": "محاولات دخول غلط كتير ورا بعض من نفس العنوان على {location} ({detail}). "
+              "ده شكل تخمين باسوردات (brute force).",
+        "en": "Many failed sign-in attempts in a row from one address on {location} ({detail}). "
+              "This looks like password guessing (brute force).",
+        "fix_ar": "فعّل login_limit في وِقاء، واستخدم باسوردات قوية، ويفضّل تضيف تأكيد بخطوتين (2FA) "
+                  "ورسالة خطأ واحدة للإيميل والباسورد الغلط.",
+    },
+    "error-leak": {
+        "ar": "صفحة الخطأ (5xx) على {location} بتطلّع تفاصيل من جوه الكود ({detail}): أسماء ملفات، queries، "
+              "وأحيانًا أسرار. ده بيسهّل على المهاجم يعرف يضرب منين.",
+        "en": "The error page (5xx) on {location} shows internal details ({detail}): file names, queries, "
+              "sometimes secrets. It tells an attacker where to aim.",
+        "fix_ar": "اقفل DEBUG في production، وسجّل الخطأ في اللوج بس، وارجع للمستخدم رسالة عامة. "
+                  "في block وِقاء بتبدّل الصفحة دي برسالة عامة ورقم مرجع.",
+    },
+    "misconfig": {
+        "ar": "إعداد خطر في التطبيق ({detail}).",
+        "en": "Risky application setting ({detail}).",
+        "fix_ar": "cookie الجلسة لازم HttpOnly وSecure؛ CORS مع credentials لازم يحدد مواقع بعينها مش * ولا null؛ "
+                  "وDEBUG لازم يبقى False في production.",
+    },
     "ssrf": {
         "ar": "رابط أو host جاي من اليوزر خلّى السيرفر يتصل بعنوان داخلي ({detail}). "
               "المهاجم يقدر يوصل لخدمات جوه السيرفر أو الشبكة، أو يسرق مفاتيح السحابة من الـ metadata.",

@@ -23,8 +23,9 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl
 
 from . import context
-from .core import DEFAULT_BAN_MINUTES, DEFAULT_MAX_BODY, MODES, Engine, install_guards
+from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, Engine, install_guards
 from .detect import Finding
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_https, is_login_attempt
 
 Scope = dict[str, Any]
 Message = dict[str, Any]
@@ -49,10 +50,14 @@ class WiqaMiddleware:
         ban_minutes: float = DEFAULT_BAN_MINUTES,
         ban_message: str | None = None,
         client_ip_header: str | None = None,
+        login_limit: int | None = None,
+        login_minutes: float = DEFAULT_LOGIN_MINUTES,
+        hide_errors: bool = True,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
-                             ban_after, ban_minutes, ban_message, client_ip_header)
+                             ban_after, ban_minutes, ban_message, client_ip_header,
+                             login_limit, login_minutes, hide_errors)
 
     @property
     def mode(self) -> str:
@@ -78,6 +83,11 @@ class WiqaMiddleware:
 
         query_pairs = _query_pairs(scope)
         receive, body, form_pairs = await _buffer_body(scope, receive, engine.max_body)
+        login_attempt = is_login_attempt(body, form_pairs)
+        locked = engine.login_locked_seconds(ip, path, login_attempt)
+        if locked:
+            await _send(send, *engine.login_locked_response(locked, ref))
+            return
 
         findings = engine.scan_request(query_pairs, body, form_pairs)
         for finding in findings:
@@ -87,53 +97,105 @@ class WiqaMiddleware:
             await _send(send, *engine.blocked_response(findings[0], ref))
             return
 
-        if not engine.guard_queries:
-            try:
-                await self.app(scope, receive, send)
-            finally:
-                if findings:
-                    engine.record_attack(ip, path, ref)
-            return
-
         attacked = bool(findings)
-        inputs = context.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
-        inputs.mode = engine.mode
+        inputs: context.RequestInputs | None = None
+        token = None
+        if engine.guard_queries:
+            inputs = context.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
+            inputs.mode = engine.mode
 
-        def report(finding: Finding) -> None:
-            nonlocal attacked
-            attacked = True
-            engine.report(finding, path, ip, ref)
+            def report(finding: Finding) -> None:
+                nonlocal attacked
+                attacked = True
+                engine.report(finding, path, ip, ref)
 
-        inputs.report = report
-        token = context.activate(inputs)
-        started = False
-        replaced = False
+            inputs.report = report
+            token = context.activate(inputs)
 
-        async def guarded_send(message: Message) -> None:
-            nonlocal started, replaced
-            if replaced:
-                return  # drop the rest of the app's own (error) response
-            if message["type"] == "http.response.start":
-                if inputs.blocked is not None:
-                    # a guard blocked a query, but the app caught WiqaBlocked and answered anyway (often 500)
-                    replaced = True
-                    await _send(send, *engine.blocked_response(inputs.blocked, ref))
-                    return
-                started = True
-            await send(message)
-
+        response = _Response(send, engine, scope, headers, path, ip, ref, inputs)
         try:
-            await self.app(scope, receive, guarded_send)
+            await self.app(scope, receive, response.send)
+            await response.flush()
         except context.WiqaBlocked as blocked:
-            if replaced:
+            if response.replaced:
                 return
-            if started:
+            if response.started:
                 raise
             await _send(send, *engine.blocked_response(blocked.finding, ref))
         finally:
-            context.deactivate(token)
+            if token is not None:
+                context.deactivate(token)
             if attacked:
                 engine.record_attack(ip, path, ref)
+            if login_attempt and response.status:
+                engine.record_login(ip, path, response.status, ref)
+
+
+class _Response:
+    """Wraps the app's send(): replaces swallowed blocks and leaky 5xx pages, notes status and settings."""
+
+    def __init__(self, send: Send, engine: Engine, scope: Scope, headers: dict[str, str], path: str,
+                 ip: str | None, ref: str, inputs: context.RequestInputs | None) -> None:
+        self._send, self.engine, self.scope, self.headers = send, engine, scope, headers
+        self.path, self.ip, self.ref, self.inputs = path, ip, ref, inputs
+        self.status = 0
+        self.started = False
+        self.replaced = False
+        self._held: Message | None = None  # start of a 5xx response, until its body is inspected
+        self._chunks: list[Message] = []
+        self._size = 0
+
+    async def send(self, message: Message) -> None:
+        if self.replaced:
+            return  # drop the rest of the app's own response
+        kind = message["type"]
+        if kind == "http.response.start":
+            await self._start(message)
+        elif kind == "http.response.body" and self._held is not None:
+            await self._hold_body(message)
+        else:
+            await self._send(message)
+
+    async def _start(self, message: Message) -> None:
+        if self.inputs is not None and self.inputs.blocked is not None:
+            # a guard blocked a query, but the app caught WiqaBlocked and answered anyway (often 500)
+            self.replaced = True
+            await _send(self._send, *self.engine.blocked_response(self.inputs.blocked, self.ref))
+            return
+        self.status = int(message.get("status", 0))
+        self.started = True
+        raw = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in message.get("headers", [])]
+        self.engine.check_settings(raw, is_https(self.scope.get("scheme", "http"), self.headers),
+                                   self.scope.get("app"), self.path)
+        if self.status >= 500:
+            self._held = message
+            return
+        await self._send(message)
+
+    async def flush(self) -> None:
+        """The app returned while a 5xx start was still held (no body was sent)."""
+        if self._held is not None and not self.replaced:
+            held, chunks = self._held, self._chunks
+            self._held, self._chunks = None, []
+            await self._send(held)
+            for chunk in chunks:
+                await self._send(chunk)
+
+    async def _hold_body(self, message: Message) -> None:
+        self._chunks.append(message)
+        self._size += len(message.get("body", b""))
+        if message.get("more_body", False) and self._size <= MAX_INSPECTED_ERROR_BODY:
+            return
+        body = b"".join(m.get("body", b"") for m in self._chunks)
+        held, chunks = self._held, self._chunks
+        self._held, self._chunks = None, []
+        if self.engine.leaked_error(body, self.path, self.ip, self.ref):
+            self.replaced = True
+            await _send(self._send, *self.engine.error_response(self.ref))
+            return
+        await self._send(held)
+        for chunk in chunks:
+            await self._send(chunk)
 
 
 def _headers(scope: Scope) -> dict[str, str]:

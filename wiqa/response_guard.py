@@ -1,0 +1,96 @@
+"""What the response says about the app: login failures, leaked errors and risky settings.
+
+Pure functions; the middlewares feed them the request and the response, core.Engine keeps the state.
+
+* Login brute force: a request that carries a password-like field (password, pass, pwd, otp, pin) and
+  is answered 400/401/403 is one failed login. An expired token answered 401 is not a login attempt,
+  so an app whose frontend retries with an old token never locks anyone out.
+* Error leaks: a 5xx response whose body shows a Python traceback, a Django/Werkzeug debug page or a
+  database exception name tells an attacker the code paths, the queries and sometimes secrets.
+* Misconfiguration, warned once per process: session cookies without HttpOnly/Secure, CORS that lets
+  any site send credentials, DEBUG left on.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Iterable, Mapping
+
+SECRET_KEY = re.compile(r"(^|[_\-.])(pass(word)?|passwd|pwd|otp|pin|passcode)$|^(pass(word)?|passwd|pwd|otp|pin)$|[a-z]Password$",
+                        re.IGNORECASE)
+LOGIN_FAILURE_STATUS = (400, 401, 403)
+MAX_INSPECTED_ERROR_BODY = 256_000
+_LEAK_PATTERNS = (
+    ("traceback", re.compile(r"Traceback \(most recent call last\)")),
+    ("stack-frame", re.compile(r"File \"[^\"]+\.py\", line \d+")),
+    ("debug-page", re.compile(r"DEBUG = True|Werkzeug Debugger|<title>[^<]*\bat /[^<]*</title>")),
+    ("database-error", re.compile(
+        r"\b(sqlalchemy\.exc|pymongo\.errors|psycopg2?\.errors?|asyncpg\.exceptions|django\.db\.utils|"
+        r"sqlite3\.(Operational|Integrity)Error|MySQLdb\._exceptions|bson\.errors)\b")),
+)
+_SESSION_COOKIE = re.compile(r"sess|token|auth|jwt|sid|login|remember", re.IGNORECASE)
+
+
+def is_login_attempt(body: Any, form_pairs: Iterable[tuple[str, str]]) -> bool:
+    if any(SECRET_KEY.search(key) and value for key, value in form_pairs):
+        return True
+    if isinstance(body, dict):
+        return any(isinstance(k, str) and SECRET_KEY.search(k) and v not in (None, "") for k, v in body.items())
+    return False
+
+
+def leak_detail(body: bytes) -> str | None:
+    """Which kind of internal detail a 5xx body shows, or None."""
+    text = body[:MAX_INSPECTED_ERROR_BODY].decode("utf-8", errors="replace")
+    for name, pattern in _LEAK_PATTERNS:
+        if pattern.search(text):
+            return name
+    return None
+
+
+def header_warnings(headers: list[tuple[str, str]], https: bool) -> list[tuple[str, str]]:
+    """(key, detail) for risky response headers. Keys deduplicate the warning per process."""
+    warnings: list[tuple[str, str]] = []
+    lower = [(k.lower(), v) for k, v in headers]
+    allow_origin = next((v.strip() for k, v in lower if k == "access-control-allow-origin"), None)
+    credentials = any(k == "access-control-allow-credentials" and v.strip().lower() == "true" for k, v in lower)
+    if credentials and allow_origin in ("*", "null"):
+        warnings.append((f"cors-{allow_origin}", f"cors-credentials-{allow_origin}"))
+    for name, value in lower:
+        if name != "set-cookie":
+            continue
+        cookie_name = value.split("=", 1)[0].strip()
+        if not _SESSION_COOKIE.search(cookie_name) or "csrf" in cookie_name.lower():
+            continue
+        attributes = {part.strip().split("=", 1)[0].lower() for part in value.split(";")[1:]}
+        if _deleting(value):
+            continue
+        if "httponly" not in attributes:
+            warnings.append((f"cookie-httponly-{cookie_name}", f"cookie-without-httponly:{cookie_name}"))
+        if https and "secure" not in attributes:
+            warnings.append((f"cookie-secure-{cookie_name}", f"cookie-without-secure:{cookie_name}"))
+    return warnings
+
+
+def _deleting(cookie: str) -> bool:
+    lowered = cookie.lower()
+    return "max-age=0" in lowered or "expires=thu, 01 jan 1970" in lowered
+
+
+def is_https(scheme: str, headers: Mapping[str, str]) -> bool:
+    forwarded = headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return scheme == "https" or forwarded == "https" or "https" in headers.get("cf-visitor", "")
+
+
+def debug_warnings(app: Any = None) -> list[tuple[str, str]]:
+    """DEBUG switched on in Django, Starlette/FastAPI or Flask."""
+    found: list[tuple[str, str]] = []
+    try:
+        from django.conf import settings
+
+        if settings.configured and getattr(settings, "DEBUG", False):
+            found.append(("debug-django", "django-debug-true"))
+    except Exception:  # Django not installed or not configured
+        pass
+    if app is not None and getattr(app, "debug", False) is True:
+        found.append(("debug-app", "app-debug-true"))
+    return found

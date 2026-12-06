@@ -23,8 +23,9 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qsl
 
 from . import context
-from .core import DEFAULT_BAN_MINUTES, DEFAULT_MAX_BODY, Engine
+from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, Engine
 from .detect import Finding
+from .response_guard import is_https, is_login_attempt
 
 __all__ = ["WiqaWSGIMiddleware"]
 
@@ -32,7 +33,7 @@ Environ = dict[str, Any]
 StartResponse = Callable[..., Callable[[bytes], Any]]
 WSGIApp = Callable[[Environ, StartResponse], Iterable[bytes]]
 
-_STATUS_TEXT = {403: "403 Forbidden"}
+_STATUS_TEXT = {403: "403 Forbidden", 429: "429 Too Many Requests", 500: "500 Internal Server Error"}
 
 
 class WiqaWSGIMiddleware:
@@ -49,10 +50,14 @@ class WiqaWSGIMiddleware:
         ban_minutes: float = DEFAULT_BAN_MINUTES,
         ban_message: str | None = None,
         client_ip_header: str | None = None,
+        login_limit: int | None = None,
+        login_minutes: float = DEFAULT_LOGIN_MINUTES,
+        hide_errors: bool = True,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
-                             ban_after, ban_minutes, ban_message, client_ip_header)
+                             ban_after, ban_minutes, ban_message, client_ip_header,
+                             login_limit, login_minutes, hide_errors)
 
     @property
     def mode(self) -> str:
@@ -73,6 +78,10 @@ class WiqaWSGIMiddleware:
 
         query_pairs = parse_qsl(_text(environ.get("QUERY_STRING", "")), keep_blank_values=True)
         body, form_pairs = _buffer_body(environ, engine.max_body)
+        login_attempt = is_login_attempt(body, form_pairs)
+        locked = engine.login_locked_seconds(ip, path, login_attempt)
+        if locked:
+            return _respond(start_response, *engine.login_locked_response(locked, ref))
 
         findings = engine.scan_request(query_pairs, body, form_pairs)
         for finding in findings:
@@ -81,26 +90,24 @@ class WiqaWSGIMiddleware:
             engine.record_attack(ip, path, ref)
             return _respond(start_response, *engine.blocked_response(findings[0], ref))
 
-        if not engine.guard_queries:
-            try:
-                return self.app(environ, start_response)
-            finally:
-                if findings:
-                    engine.record_attack(ip, path, ref)
-
         attacked = bool(findings)
-        raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
-        inputs = context.collect(query_pairs, body, form_pairs, path, raw_headers)
-        inputs.mode = engine.mode
+        inputs: context.RequestInputs | None = None
+        token = None
+        if engine.guard_queries:
+            raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
+            inputs = context.collect(query_pairs, body, form_pairs, path, raw_headers)
+            inputs.mode = engine.mode
 
-        def report(finding: Finding) -> None:
-            nonlocal attacked
-            attacked = True
-            engine.report(finding, path, ip, ref)
+            def report(finding: Finding) -> None:
+                nonlocal attacked
+                attacked = True
+                engine.report(finding, path, ip, ref)
 
-        inputs.report = report
+            inputs.report = report
+            token = context.activate(inputs)
+
         held = _HeldResponse(start_response)
-        token = context.activate(inputs)
+        status = 0
         try:
             try:
                 result = self.app(environ, held.start_response)
@@ -108,15 +115,29 @@ class WiqaWSGIMiddleware:
                 if held.sent:
                     raise
                 return _respond(start_response, *engine.blocked_response(blocked.finding, ref))
-            if inputs.blocked is not None and not held.sent:
+            if inputs is not None and inputs.blocked is not None and not held.sent:
                 _close(result)  # drop the app's own (usually 500) answer
                 return _respond(start_response, *engine.blocked_response(inputs.blocked, ref))
+            status = held.status
+            if held.headers is not None:
+                https = is_https(environ.get("wsgi.url_scheme", "http"), headers)
+                engine.check_settings(held.headers, https, None, path)
+            if status >= 500 and not held.sent:
+                body_bytes = b"".join(result)
+                _close(result)
+                if engine.leaked_error(body_bytes, path, ip, ref):
+                    return _respond(start_response, *engine.error_response(ref), status_text="500 Internal Server Error")
+                held.release()
+                return [body_bytes]
             held.release()
             return result
         finally:
-            context.deactivate(token)
+            if token is not None:
+                context.deactivate(token)
             if attacked:
                 engine.record_attack(ip, path, ref)
+            if login_attempt and status:
+                engine.record_login(ip, path, status, ref)
 
 
 class _HeldResponse:
@@ -127,6 +148,17 @@ class _HeldResponse:
         self._args: tuple | None = None
         self._passthrough = False  # the app starts its response lazily, during iteration
         self.sent = False
+
+    @property
+    def status(self) -> int:
+        try:
+            return int(str(self._args[0]).split(" ", 1)[0]) if self._args else 0
+        except ValueError:
+            return 0
+
+    @property
+    def headers(self) -> list[tuple[str, str]] | None:
+        return list(self._args[1]) if self._args else None
 
     def start_response(self, status: str, headers: list, exc_info: Any = None) -> Callable[[bytes], Any]:
         if self._passthrough:
@@ -194,8 +226,8 @@ def _buffer_body(environ: Environ, max_body: int) -> tuple[Any, list[tuple[str, 
 
 
 def _respond(start_response: StartResponse, status: int, headers: list[tuple[str, str]],
-             body: bytes) -> list[bytes]:
-    start_response(_STATUS_TEXT.get(status, str(status)), headers)
+             body: bytes, status_text: str | None = None) -> list[bytes]:
+    start_response(status_text or _STATUS_TEXT.get(status, str(status)), headers)
     return [body]
 
 
