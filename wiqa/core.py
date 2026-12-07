@@ -14,14 +14,16 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
-from . import ban, cross_site, mongo_guard, response_guard, sql_guard, upload_guard
+from . import ban, context, cross_site, mass, mongo_guard, redirect, response_guard, sql_guard, upload_guard
 from .detect import Finding, scan_form, scan_json, scan_query
 from .messages import explain
 
 cross_site_module = cross_site
 
 MODES = ("monitor", "block")
-DEFAULT_MAX_BODY = 1_000_000
+# Bodies are read whole to be judged; a JSON or form body over this is reported as oversized-input rather
+# than passed on unread (an attacker would otherwise pad the body past the limit).
+DEFAULT_MAX_BODY = 8_000_000
 BLOCK_STATUS = 403
 DEFAULT_BAN_MINUTES = 15
 DEFAULT_BLOCK_MESSAGE = "تم رفض الطلب لأسباب أمنية. / Request blocked for security reasons."
@@ -68,11 +70,15 @@ class Engine:
         cross_site: str = "log",
         trusted_origins: Iterable[str] | None = None,
         events_file: str | None = None,
+        redirect_hosts: Iterable[str] | None = None,
+        mass_assignment: str = "log",
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
         if cross_site not in cross_site_module.CROSS_SITE_MODES:
             raise ValueError(f"cross_site must be one of {cross_site_module.CROSS_SITE_MODES}, got {cross_site!r}")
+        if mass_assignment not in mass.MODES:
+            raise ValueError(f"mass_assignment must be one of {mass.MODES}, got {mass_assignment!r}")
         self.mode = mode
         self.max_body = max_body
         self.logger = logger or logging.getLogger("wiqa")
@@ -91,6 +97,8 @@ class Engine:
         self.cross_site = cross_site
         self.trusted_origins = cross_site_module.normalize_origins(trusted_origins)
         self.events_file = events_file
+        self.redirect_hosts = redirect.normalize_hosts(redirect_hosts)
+        self.mass_assignment = mass_assignment
         self._events_lock = threading.Lock()
         self._warned: set[str] = set()
         if guard_queries:
@@ -131,7 +139,7 @@ class Engine:
     def scan_request(self, query_pairs: list[tuple[str, str]], body: Any,
                      form_pairs: list[tuple[str, str]]) -> list[Finding]:
         findings = scan_query(query_pairs)
-        if body is not None:
+        if body is not None and not isinstance(body, str):  # a text body is judged where the app uses it
             findings.extend(scan_json(body))
         findings.extend(scan_form(form_pairs))
         return findings
@@ -151,6 +159,32 @@ class Engine:
             return finding
         self._log_event(finding, path, ip, ref)
         return None
+
+    def prepare(self, inputs: context.RequestInputs, report: Callable[[Finding], None], path: str,
+                ip: str | None, ref: str) -> Finding | None:
+        """Set up the per-request record. Returns the oversized-input finding when the request could
+        not be inspected whole (it was reported through report)."""
+        inputs.mode = self.mode
+        inputs.report = report
+        inputs.notice = lambda finding: self.notice(finding, path, ip, ref)
+        inputs.mass_assignment = self.mass_assignment
+
+        def warn(finding: Finding) -> None:  # log-only findings (mass assignment in log mode), once each
+            key = (finding.kind, finding.location, finding.detail)
+            if key not in inputs.seen:
+                inputs.seen.add(key)
+                self._log_event(finding, path, ip, ref)
+
+        inputs.warn = warn
+        if inputs.overflow:
+            finding = Finding("oversized-input", "request", inputs.overflow)
+            report(finding)
+            return finding
+        return None
+
+    def redirect_blocked(self, location: str | None, inputs: context.RequestInputs | None) -> bool:
+        """An open redirect in the response. True when the response must be replaced (block mode)."""
+        return redirect.inspect(location, inputs, self.redirect_hosts)
 
     # ---- events file (for the monthly report) ----
 

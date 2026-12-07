@@ -18,9 +18,13 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 from urllib.parse import unquote
 
-MAX_DEPTH = 32
-MAX_NODES = 5_000
-MAX_REGEX_SCAN_LEN = 2_000
+# Generous on purpose: a request is scanned whole, and one too big or too deep to scan is reported as
+# oversized-input rather than half-checked (padding must never hide a payload).
+MAX_DEPTH = 256
+MAX_NODES = 500_000
+# JSON Schema / OpenAPI keywords start with "$" but are not MongoDB operators
+SCHEMA_KEYS = frozenset({"$schema", "$ref", "$id", "$anchor", "$defs", "$comment", "$vocabulary", "$dynamicRef",
+                         "$dynamicAnchor"})
 
 # A group that contains a quantifier and is itself quantified: (a+)+, (\w*)*, (.+){2,}
 _NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,?\d*\})")
@@ -28,7 +32,6 @@ _NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*(?
 _ALTERNATION_QUANTIFIED = re.compile(r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*[+*]")
 # A quantifier that closes a group which is itself quantified, at any nesting depth: ((ab)*)+
 _QUANTIFIED_CLOSE = re.compile(r"[+*}]\s*\)\s*(?:[+*]|\{\d+,?\d*\})")
-MAX_XSS_SCAN_LEN = 20_000
 _XSS = re.compile(
     r"""<\s*/?\s*(?:script|iframe|frame|frameset|object|embed|applet|base|meta)\b
     |<\s*[a-z][^>]*?[\s/"'](on[a-z]{3,})\s*=
@@ -48,27 +51,28 @@ class Finding:
 
 
 def regex_risk(value: str) -> bool:
-    """True when the string looks like a catastrophic-backtracking regex."""
-    if len(value) > MAX_REGEX_SCAN_LEN or "(" not in value:
+    """True when the string looks like a catastrophic-backtracking regex (Rust engine)."""
+    if "(" not in value:
         return False
-    return bool(
-        _NESTED_QUANTIFIER.search(value)
-        or _ALTERNATION_QUANTIFIED.search(value)
-        or _QUANTIFIED_CLOSE.search(value)
-    )
+    from . import _engine  # local: _engine is loaded with the first check, not at import of the types
+
+    return _engine.regex_risk(value)
 
 
 def xss_risk(value: str) -> bool:
-    """True when the string carries markup that would run script if rendered as HTML."""
-    if len(value) > MAX_XSS_SCAN_LEN or not any(c in value for c in "<:&%"):
+    """True when the string carries markup that would run script if rendered as HTML (Rust engine)."""
+    if not any(c in value for c in "<:&%"):
         return False
-    decoded = html.unescape(unquote(value)) if ("&" in value or "%" in value) else value
-    return bool(_XSS.search(decoded))
+    from . import _engine
+
+    return _engine.xss_risk(value)
 
 
 def _value_findings(value: str, location: str) -> list[Finding]:
     found = []
-    if regex_risk(value):
+    # a sentence that mentions a pattern ("my regex (a+)+ is slow") is prose, not a pattern; a $regex or
+    # re.compile built from user text is still judged where it is used
+    if not any(c.isspace() for c in value) and regex_risk(value):
         found.append(Finding("regex-dos", location, "nested-quantifier"))
     if xss_risk(value):
         found.append(Finding("xss", location, "script-markup"))
@@ -82,14 +86,22 @@ def scan_query(pairs: list[tuple[str, str]]) -> list[Finding]:
         if match:
             base = key.split("[", 1)[0]
             findings.append(Finding("nosql-operator", f"query.{base}", match.group(1)))
-        elif key.startswith("$"):
+        elif is_operator_key(key):
             findings.append(Finding("nosql-operator", f"query.{key}", key))
         findings.extend(_value_findings(value, f"query.{key}"))
     return findings
 
 
-def scan_json(data: Any) -> list[Finding]:
-    return list(_walk(data, "body", 0, [0]))
+def is_operator_key(key: str) -> bool:
+    return key.startswith("$") and key not in SCHEMA_KEYS
+
+
+def scan_json(data: Any, prefix: str = "body") -> list[Finding]:
+    state = [0, ""]  # values visited, overflow reason
+    findings = list(_walk(data, prefix, 0, state))
+    if state[1]:
+        findings.append(Finding("oversized-input", prefix, state[1]))
+    return findings
 
 
 def scan_form(pairs: list[tuple[str, str]]) -> list[Finding]:
@@ -97,18 +109,25 @@ def scan_form(pairs: list[tuple[str, str]]) -> list[Finding]:
     return [Finding(f.kind, "body" + f.location[len("query"):], f.detail) for f in scan_query(pairs)]
 
 
-def _walk(node: Any, path: str, depth: int, count: list[int]) -> Iterator[Finding]:
-    count[0] += 1
-    if depth > MAX_DEPTH or count[0] > MAX_NODES:
+def _walk(node: Any, path: str, depth: int, state: list) -> Iterator[Finding]:
+    state[0] += 1
+    if depth > MAX_DEPTH:
+        state[1] = "too-deep"
+        return
+    if state[0] > MAX_NODES:
+        state[1] = "too-many-values"
         return
     if isinstance(node, dict):
         for key, value in node.items():
             key_str = str(key)
-            if key_str.startswith("$"):
+            bracket = _BRACKET_OPERATOR.search(key_str)
+            if is_operator_key(key_str):
                 yield Finding("nosql-operator", path, key_str)
-            yield from _walk(value, f"{path}.{key_str}", depth + 1, count)
+            elif bracket and key_str.endswith("]"):
+                yield Finding("nosql-operator", f"{path}.{key_str.split('[', 1)[0]}", bracket.group(1))
+            yield from _walk(value, f"{path}.{key_str}", depth + 1, state)
     elif isinstance(node, list):
         for index, item in enumerate(node):
-            yield from _walk(item, f"{path}[{index}]", depth + 1, count)
+            yield from _walk(item, f"{path}[{index}]", depth + 1, state)
     elif isinstance(node, str):
         yield from _value_findings(node, path)

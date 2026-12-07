@@ -3,6 +3,9 @@
 * Unsafe deserialization (an attack, blocked): pickle.loads, or yaml.load / yaml.unsafe_load with a loader
   that can build arbitrary objects (Loader, UnsafeLoader), on data the user sent: a request value or a cookie, as is, base64- or hex-decoded. Loading
   such data runs the attacker's code on the server. The app loading its own cache or files never fires.
+* Code built from user text (an attack, blocked): eval() or exec() on code that contains a call the user
+  typed, eval(f"({request.args['expr']})"). Short values and text without a call never count, so code a
+  library generates (a template compiled during the request) does not fire on ordinary words.
 * Weak password hashing (a weakness in the code, logged once, never blocked): a password-like field
   from the request passed to md5 or sha1 directly (or with a salt in front or behind). A leaked database
   hashed that way is cracked in hours.
@@ -24,6 +27,7 @@ from .detect import Finding
 
 MIN_SECRET_BYTES = 32
 MIN_PASSWORD_LEN = 4
+MIN_CODE_TAINT = 8
 WELL_KNOWN_SECRETS = {
     "secret", "secret_key", "secretkey", "changeme", "change-me", "password", "jwt_secret", "jwt-secret",
     "your-secret-key", "your_secret_key", "mysecret", "supersecret", "super-secret", "secret123", "123456",
@@ -108,6 +112,63 @@ def _guard_deserialize(data: Any, kind: str) -> None:
         _local.busy = False
     for finding in findings:
         inputs.handle(finding)
+
+
+# ---------- eval / exec ----------
+
+def check_code(code: Any, inputs: context.RequestInputs, kind: str) -> list[Finding]:
+    """User text with a call in it, inside code about to run: the whole code, or wrapped by the app."""
+    if isinstance(code, (bytes, bytearray)):
+        code = bytes(code).decode("utf-8", errors="replace")
+    if not isinstance(code, str):
+        return []
+    for value in inputs.strings:
+        if value == code.strip() and "(" in value or (len(value) >= MIN_CODE_TAINT and "(" in value
+                                                         and value in code):
+            return [Finding("unsafe-deserialization", kind, "user-data")]
+    return []
+
+
+def _patch_code_runners() -> list[str]:
+    import builtins
+    import sys
+
+    if getattr(builtins.eval, "_wiqa", False):
+        return []
+    original_eval, original_exec = builtins.eval, builtins.exec
+
+    def guard(code: Any, kind: str) -> None:
+        inputs = context.current()
+        if inputs is None or _busy():
+            return
+        _local.busy = True
+        try:
+            findings = check_code(code, inputs, kind)
+        finally:
+            _local.busy = False
+        for finding in findings:
+            inputs.handle(finding)
+
+    # eval(expr) and exec(code) without namespaces run in the caller's: hand them on unchanged
+    def eval_(source: Any, globals: Any = None, locals: Any = None, /) -> Any:  # noqa: A002
+        guard(source, "eval")
+        if globals is None:
+            frame = sys._getframe(1)
+            globals, locals = frame.f_globals, frame.f_locals if locals is None else locals
+        return original_eval(source, globals, locals)
+
+    def exec_(source: Any, globals: Any = None, locals: Any = None, /, **kwargs: Any) -> Any:  # noqa: A002
+        guard(source, "exec")
+        if globals is None:
+            frame = sys._getframe(1)
+            globals, locals = frame.f_globals, frame.f_locals if locals is None else locals
+        return original_exec(source, globals, locals, **kwargs)
+
+    for wrapper, original in ((eval_, original_eval), (exec_, original_exec)):
+        wrapper.__name__, wrapper.__doc__ = original.__name__, original.__doc__
+        wrapper._wiqa = True  # type: ignore[attr-defined]
+    builtins.eval, builtins.exec = eval_, exec_
+    return ["eval", "exec"]
 
 
 def _yaml_loader_unsafe(loader: Any) -> bool:
@@ -282,4 +343,4 @@ def _patch_jwt() -> list[str]:
 
 
 def install() -> list[str]:
-    return _patch_pickle() + _patch_yaml() + _patch_hashlib() + _patch_jwt()
+    return _patch_pickle() + _patch_yaml() + _patch_hashlib() + _patch_jwt() + _patch_code_runners()

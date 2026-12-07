@@ -1,0 +1,111 @@
+"""Second-order injection: an attack saved earlier that goes off when the app reads it back.
+
+A user name like  x' OR 1=1--  or a file title with  ; rm -rf  does nothing when it is stored, and runs
+later when the app reads it from the database and puts it into a query or a command by hand. The request
+that triggers it carries nothing suspicious, so request-only checks never see it.
+
+While a request runs, text the app reads back from its database (SQL rows, MongoDB documents) is kept for
+that request only. When a statement or a shell command is about to run, that text is judged the same way
+user input is: stored text that changes the statement's structure is the attack. Stored text used safely
+(bound parameters, a value inside a string literal) never fires. Only text that could change a statement
+is kept: it needs a quote, a statement separator, a comment, a shell operator or brackets. Numbers, names,
+Arabic text and lists like "1,2,3" are never kept.
+"""
+from __future__ import annotations
+
+import functools
+import inspect
+import re
+from typing import Any, Callable
+
+from . import context
+from .detect import Finding
+
+# Budgets per request, no length limit per text: a stored name padded to any length is still kept.
+MAX_STORED = 20_000            # risky texts kept
+MAX_STORED_CHARS = 8_000_000   # their total length (the same budget as a request's own text)
+MAX_NODES = 500_000            # values visited per result
+MAX_DEPTH = 6
+MIN_LEN = 3
+RISKY = re.compile(r"""['"`;|&$<>]|--|/\*|#|\(\s*select\b|\bunion\b""", re.IGNORECASE)
+
+
+def _keep(inputs: context.RequestInputs, text: str) -> None:
+    if len(text) < MIN_LEN or text in inputs.stored or not RISKY.search(text):
+        return
+    used = inputs.cache.get("stored_chars", 0)
+    if len(inputs.stored) >= MAX_STORED or used + len(text) > MAX_STORED_CHARS:
+        return
+    inputs.stored[text] = None
+    inputs.cache["stored_chars"] = used + len(text)
+
+
+def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
+    """Keep the risky text found in a database result: rows, a document, or a list of them."""
+    if inputs is None or result is None:
+        return
+    visited = [0]
+
+    def walk(node: Any, depth: int) -> None:
+        visited[0] += 1
+        if visited[0] > MAX_NODES or depth > MAX_DEPTH or node is None:
+            return
+        if isinstance(node, str):
+            _keep(inputs, node)
+        elif isinstance(node, dict):
+            for value in node.values():
+                walk(value, depth + 1)
+        elif isinstance(node, (list, tuple)):  # rows are tuples (DB-API) or Row objects (tuple-like)
+            for item in node:
+                walk(item, depth + 1)
+        elif hasattr(node, "_mapping"):  # a SQLAlchemy Row
+            for value in tuple(node):
+                walk(value, depth + 1)
+
+    walk(result, 0)
+
+
+def second_order(inputs: context.RequestInputs | None,
+                 judge: Callable[[list[str]], Finding | None]) -> Finding | None:
+    """The second-order finding for a statement or a command, or None. judge(values) -> Finding."""
+    if inputs is None or not inputs.stored:
+        return None
+    fresh = set(inputs.strings)
+    stored = [s for s in inputs.stored if s not in fresh]  # the user's own text is a first-order case
+    if not stored:
+        return None
+    finding = judge(stored)
+    return Finding("second-order-injection", finding.location, finding.kind) if finding else None
+
+
+def watch(original: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a fetch method (fetchone, fetchall, find_one...) so the rows it returns are kept."""
+    if getattr(original, "_wiqa_rows", False):
+        return original
+    if inspect.iscoroutinefunction(original):
+        @functools.wraps(original)
+        async def async_rows(*args: Any, **kwargs: Any) -> Any:
+            result = await original(*args, **kwargs)
+            absorb(context.current(), result)
+            return result
+        async_rows._wiqa_rows = True  # type: ignore[attr-defined]
+        return async_rows
+
+    @functools.wraps(original)
+    def rows(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        absorb(context.current(), result)
+        return result
+    rows._wiqa_rows = True  # type: ignore[attr-defined]
+    return rows
+
+
+def watch_methods(cls: Any, names: tuple[str, ...]) -> bool:
+    """Wrap the fetch methods a class defines itself. True when any was wrapped now."""
+    done = False
+    for name in names:
+        original = cls.__dict__.get(name)
+        if callable(original) and not getattr(original, "_wiqa_rows", False):
+            setattr(cls, name, watch(original))
+            done = True
+    return done

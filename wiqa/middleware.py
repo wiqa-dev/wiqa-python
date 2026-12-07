@@ -59,12 +59,15 @@ class WiqaMiddleware:
         cross_site: str = "log",
         trusted_origins: Iterable[str] | None = None,
         events_file: str | None = None,
+        redirect_hosts: Iterable[str] | None = None,
+        mass_assignment: str = "log",
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
-                             max_upload, cross_site, trusted_origins, events_file)
+                             max_upload, cross_site, trusted_origins, events_file,
+                             redirect_hosts, mass_assignment)
 
     @property
     def mode(self) -> str:
@@ -96,7 +99,8 @@ class WiqaMiddleware:
             await _send(send, *engine.blocked_response(cross, ref))
             return
 
-        receive, body, form_pairs, uploads = await _buffer_body(scope, receive, engine.max_body, engine.max_upload)
+        receive, body, form_pairs, uploads, too_large = await _buffer_body(scope, receive, engine.max_body,
+                                                                            engine.max_upload)
         form_pairs = form_pairs + [(f"{u.field}.filename", u.filename) for u in uploads]
         login_attempt = is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
@@ -106,6 +110,8 @@ class WiqaMiddleware:
             return
 
         findings = engine.scan_request(query_pairs, body, form_pairs) + engine.scan_uploads(uploads)
+        if too_large:
+            findings.append(Finding("oversized-input", "body", "too-large"))
         for finding in findings:
             engine.report(finding, path, ip, ref)
         if findings and engine.mode == "block":
@@ -118,15 +124,17 @@ class WiqaMiddleware:
         token = None
         if engine.guard_queries:
             inputs = context.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
-            inputs.mode = engine.mode
 
             def report(finding: Finding) -> None:
                 nonlocal attacked
                 attacked = True
                 engine.report(finding, path, ip, ref)
 
-            inputs.report = report
-            inputs.notice = lambda finding: engine.notice(finding, path, ip, ref)
+            oversized = engine.prepare(inputs, report, path, ip, ref)
+            if oversized is not None and engine.mode == "block":
+                engine.record_attack(ip, path, ref)
+                await _send(send, *engine.blocked_response(oversized, ref))
+                return
             token = context.activate(inputs)
 
         response = _Response(send, engine, scope, headers, path, ip, ref, inputs)
@@ -188,9 +196,14 @@ class _Response:
             self.replaced = True
             await _send(self._send, *self.engine.blocked_response(self.inputs.blocked, self.ref))
             return
+        raw = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in message.get("headers", [])]
+        location = next((v for k, v in raw if k.lower() == "location"), None)
+        if location is not None and self.inputs is not None and self.engine.redirect_blocked(location, self.inputs):
+            self.replaced = True
+            await _send(self._send, *self.engine.blocked_response(self.inputs.blocked, self.ref))
+            return
         self.status = int(message.get("status", 0))
         self.started = True
-        raw = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in message.get("headers", [])]
         self.engine.check_settings(raw, is_https(self.scope.get("scheme", "http"), self.headers),
                                    self.scope.get("app"), self.path)
         if self.status >= 500:
@@ -234,25 +247,27 @@ def _query_pairs(scope: Scope) -> list[tuple[str, str]]:
 
 
 def _content_type(scope: Scope) -> bytes:
+    """The Content-Type as sent: the multipart boundary in it is case-sensitive."""
     for name, value in scope.get("headers", []):
         if name.lower() == b"content-type":
-            return value.lower()
+            return value
     return b""
 
 
 async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
-                       ) -> tuple[Receive, Any, list[tuple[str, str]], list[Upload]]:
-    """Read a JSON, form or multipart body once, then hand the app a receive() that replays it.
+                       ) -> tuple[Receive, Any, list[tuple[str, str]], list[Upload], bool]:
+    """Read the body once, then hand the app a receive() that replays it.
 
-    Returns (receive, parsed_json_or_None, form_pairs, uploads). Other content types are not read at all.
-    A multipart body larger than max_upload is passed on without being judged.
+    Returns (receive, body, form_pairs, uploads, too_large). body is the parsed JSON, or the text of any
+    other body (text/plain, XML, a missing content type: apps json.loads those too), or None.
+    A JSON or form body over max_body is not judged and too_large is True. A multipart body over
+    max_upload, or another body over max_body, is passed on without being judged (files, binary data).
     """
     content_type = _content_type(scope)
-    is_json = b"json" in content_type
-    is_form = b"application/x-www-form-urlencoded" in content_type
-    is_multipart = b"multipart/form-data" in content_type
-    if not (is_json or is_form or is_multipart):
-        return receive, None, [], []
+    lowered = content_type.lower()
+    is_json = b"json" in lowered
+    is_form = b"application/x-www-form-urlencoded" in lowered
+    is_multipart = b"multipart/form-data" in lowered
     limit = max_upload if is_multipart else max_body
 
     messages: list[Message] = []
@@ -265,23 +280,16 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
             break
         size += len(message.get("body", b""))
         more = message.get("more_body", False)
-        if is_multipart and size > limit:
+        if size > limit:
             break  # too big to judge: stop reading, the app gets the rest straight from the client
 
     parsed: Any = None
     form_pairs: list[tuple[str, str]] = []
     uploads: list[Upload] = []
+    too_large = size > limit and (is_json or is_form)
     if size <= limit and not more:
         raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
-        if is_json:
-            try:
-                parsed = json.loads(raw) if raw else None
-            except (ValueError, UnicodeDecodeError):
-                parsed = None  # invalid JSON is the app's problem to reject, not ours
-        elif is_multipart:
-            form_pairs, uploads = parse_multipart(raw, content_type.decode("latin-1"))
-        else:
-            form_pairs = parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+        parsed, form_pairs, uploads = _parse(raw, content_type, is_json, is_form, is_multipart)
 
     pending = list(messages)
 
@@ -290,7 +298,29 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
             return pending.pop(0)
         return await receive()
 
-    return replay, parsed, form_pairs, uploads
+    return replay, parsed, form_pairs, uploads, too_large
+
+
+def _parse(raw: bytes, content_type: bytes, is_json: bool, is_form: bool, is_multipart: bool,
+           ) -> tuple[Any, list[tuple[str, str]], list[Upload]]:
+    """(json_or_text, form_pairs, uploads) for one body. Shared with the WSGI middleware."""
+    if not raw:
+        return None, [], []
+    if is_multipart:
+        form_pairs, uploads = parse_multipart(raw, content_type.decode("latin-1"))
+        return None, form_pairs, uploads
+    if is_form:
+        return None, parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True), []
+    if is_json:
+        try:
+            return json.loads(raw), [], []
+        except (ValueError, UnicodeDecodeError):
+            pass  # invalid JSON is the app's problem to reject; its text is still tracked below
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, [], []  # binary data: not text the app can put into a query
+    return text, [], []
 
 
 async def _send(send: Send, status: int, headers: list[tuple[str, str]], body: bytes) -> None:

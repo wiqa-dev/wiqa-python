@@ -7,20 +7,27 @@ Outside a request (scripts, background jobs) there is no RequestInputs and the g
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import contextvars
+import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote
 
 from .detect import Finding
 
-MAX_STRINGS = 2_000
-MAX_STRING_LEN = 10_000
-MAX_OPERATOR_VALUES = 200
-MAX_DEPTH = 32
-MAX_ID_VALUES = 500
-MAX_COOKIES = 50
+# Every value the user sent is kept whole: a cap that dropped values or cut them short would let an attacker
+# pad the request and slip the real payload past the checks. Only absurd requests go over these, and they
+# are flagged as oversized-input instead of being half-inspected.
+MAX_TOTAL_CHARS = 8_000_000
+MAX_OPERATOR_VALUES = 5_000
+MAX_DEPTH = 256
 TRACKED_HEADERS = (b"user-agent", b"referer")
+_BASE64 = re.compile(r"^[A-Za-z0-9+/_-]+={0,2}$")
+_NOT_TEXT = re.compile(r"[\x00-\x08\x0e-\x1f\ufffd]")  # control bytes or broken UTF-8: not text
+_PROXY_HEADER = re.compile(r"^x-(forwarded|real-ip|request-id|amzn|cloud|vercel|nf-)")
 
 
 class WiqaBlocked(Exception):
@@ -56,6 +63,17 @@ class RequestInputs:
     # header values (Referer, User-Agent) and the request's own host: never a user-chosen SSRF target
     header_values: set[str] = field(default_factory=set)
     own_host: str = ""
+    # the site's own host names (Host, X-Forwarded-Host): a redirect there is never an open redirect
+    own_hosts: set[str] = field(default_factory=set)
+    # why the request could not be inspected whole ("" when it could)
+    overflow: str = ""
+    # text read back from the database during this request (second-order injection)
+    stored: dict[str, None] = field(default_factory=dict)
+    # mass assignment: the body and form fields as sent, the setting, and the log-only reporter
+    mass_body: Any = None
+    mass_pairs: list[tuple[str, str]] = field(default_factory=list)
+    mass_assignment: str = "log"
+    warn: Callable[[Finding], None] | None = None
     # weaknesses in the app's code (weak hashing, JWT misuse): logged, never blocked, not an attack
     notice: Callable[[Finding], None] | None = None
 
@@ -106,41 +124,106 @@ def collect(
     inputs = RequestInputs(path=path)
     strings: dict[str, None] = {}  # insertion-ordered set
     ids = inputs.id_values
+    total = [0]
 
-    def add(value: str) -> None:
-        if value and len(strings) < MAX_STRINGS:
-            strings[value[:MAX_STRING_LEN]] = None
+    def keep(value: str) -> None:
+        if not value or value in strings:
+            return
+        total[0] += len(value)
+        if total[0] > MAX_TOTAL_CHARS:
+            inputs.overflow = "too-much-text"
+            return
+        strings[value] = None
 
-    for key, value in list(query_pairs) + list(form_pairs):
+    def add(value: str, depth: int = 0) -> None:
+        if not isinstance(value, str) or not value:
+            return
+        keep(value)
+        # apps often tidy a value before use: " x' OR 1=1-- ".strip(), or email.lower()
+        trimmed = value.strip()
+        if trimmed != value:
+            keep(trimmed)
+        lower = value.lower()
+        if lower != value:
+            keep(lower)
+        # a base64 value (a pagination cursor, a token) is read decoded as well
+        if len(trimmed) >= 8 and _BASE64.match(trimmed):
+            decoded = _b64(trimmed)
+            if decoded and not _NOT_TEXT.search(decoded):
+                add(decoded, depth + 1)
+        # JSON sent inside a value (?filter={"name": ...}, a text body the app json.loads) is read too
+        if trimmed[:1] in ("{", "[") and depth < 4:
+            try:
+                parsed = json.loads(trimmed)
+            except ValueError:
+                return
+            _walk(parsed, add, inputs, depth + 1)
+
+    pairs = list(query_pairs) + list(form_pairs)
+    for key, value in pairs:
         add(key)
         add(value)
-        if _is_id_key(key) and value and len(ids) < MAX_ID_VALUES:
+        if _is_id_key(key) and value:
             ids.add(value)
         if value and _is_secret_key(key):
             inputs.secrets.append(value)
         operator = _bracket_operator(key)
         if operator:
             _add_operator(inputs, {operator: value})
-    _walk(body, add, inputs, 0)
+    if isinstance(body, str):
+        add(body)
+    else:
+        _walk(body, add, inputs, 0)
     _collect_ids(body, ids, False, 0)
     if isinstance(body, dict):
         inputs.secrets.extend(v for k, v in body.items() if isinstance(k, str) and isinstance(v, str) and v
                               and _is_secret_key(k))
     for segment in path.split("/"):
         add(unquote(segment))
-        if segment and len(ids) < MAX_ID_VALUES:
+        add(segment)
+        if segment:
             ids.add(unquote(segment))
     for name, value in headers:
-        if name.lower() in TRACKED_HEADERS:
-            add(value.decode("latin-1"))
-            inputs.header_values.add(value.decode("latin-1")[:MAX_STRING_LEN])
-        elif name.lower() == b"host":
-            inputs.own_host = value.decode("latin-1").rsplit(":", 1)[0].strip("[]").lower()
-        elif name.lower() == b"cookie":
-            inputs.cookies.extend(_cookie_values(value.decode("latin-1")))
+        name = name.lower()
+        text = value.decode("latin-1")
+        if name in TRACKED_HEADERS:
+            add(text)
+            inputs.header_values.add(text)
+        elif name == b"host":
+            inputs.own_host = text.rsplit(":", 1)[0].strip("[]").lower()
+            _own_host(inputs, text)
+        elif name == b"x-forwarded-host":
+            _own_host(inputs, text)
+        elif name == b"cookie":
+            for cookie in _cookie_values(text):
+                inputs.cookies.append(cookie)
+                add(cookie)
+                inputs.header_values.add(cookie)
+        elif name.startswith(b"x-") and not _PROXY_HEADER.match(name.decode("latin-1")):
+            # X-Tenant, X-Api-Version...: apps read them and sometimes build queries from them
+            add(text)
+            inputs.header_values.add(text)
 
     inputs.strings = list(strings)
+    inputs.mass_body = body
+    inputs.mass_pairs = pairs
     return inputs
+
+
+def _b64(text: str) -> str:
+    padded = text + "=" * (-len(text) % 4)
+    try:
+        raw = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=True)
+    except (binascii.Error, ValueError):
+        return ""
+    return raw.decode("utf-8", errors="replace")
+
+
+def _own_host(inputs: RequestInputs, value: str) -> None:
+    host = value.split(",")[0].strip().lower()
+    if host:
+        inputs.own_hosts.add(host)
+        inputs.own_hosts.add(re.sub(r":\d+$", "", host))
 
 
 def _is_secret_key(key: str) -> bool:
@@ -151,11 +234,14 @@ def _is_secret_key(key: str) -> bool:
 
 def _cookie_values(header: str) -> list[str]:
     values = []
-    for part in header.split(";")[:MAX_COOKIES]:
+    # every cookie counts (no cap: fifty dummy cookies must not hide the real one); frameworks differ on
+    # %-decoding cookie values, so both the raw and the decoded value are tracked
+    for part in header.split(";"):
         if "=" in part:
-            value = unquote(part.split("=", 1)[1].strip().strip('"'))
-            if value:
-                values.append(value[:MAX_STRING_LEN])
+            raw = part.split("=", 1)[1].strip().strip('"')
+            for value in dict.fromkeys((raw, unquote(raw))):
+                if value:
+                    values.append(value)
     return values
 
 
@@ -167,7 +253,7 @@ def _is_id_key(key: str) -> bool:
 
 def _collect_ids(node: Any, ids: set[str], under_id_key: bool, depth: int) -> None:
     """Values of id-like JSON fields ({"order_id": 1053}, {"ids": ["a", "b"]}), numbers included."""
-    if depth > MAX_DEPTH or len(ids) >= MAX_ID_VALUES:
+    if depth > MAX_DEPTH:
         return
     if isinstance(node, dict):
         for key, value in node.items():
@@ -190,19 +276,27 @@ def _bracket_operator(key: str) -> str | None:
 def _add_operator(inputs: RequestInputs, value: dict) -> None:
     if len(inputs.operator_values) < MAX_OPERATOR_VALUES:
         inputs.operator_values.append(value)
+    else:
+        inputs.overflow = "too-many-operators"
 
 
-def _walk(node: Any, add: Callable[[str], None], inputs: RequestInputs, depth: int) -> None:
+def _walk(node: Any, add: Callable[..., None], inputs: RequestInputs, depth: int) -> None:
     if depth > MAX_DEPTH:
+        inputs.overflow = "too-deep"
         return
     if isinstance(node, dict):
         if any(str(k).startswith("$") for k in node):
             _add_operator(inputs, node)
         for key, value in node.items():
             add(str(key))
+            operator = _bracket_operator(str(key))
+            if operator:
+                _add_operator(inputs, {operator: value})
             _walk(value, add, inputs, depth + 1)
     elif isinstance(node, list):
         for item in node:
             _walk(item, add, inputs, depth + 1)
     elif isinstance(node, str):
-        add(node)
+        add(node, depth)
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        add(str(node))

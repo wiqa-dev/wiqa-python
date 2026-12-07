@@ -16,14 +16,16 @@ import re
 import sys
 from typing import Any, Iterable, Mapping
 
-SECRET_KEY = re.compile(r"(^|[_\-.])(pass(word)?|passwd|pwd|otp|pin|passcode)$|^(pass(word)?|passwd|pwd|otp|pin)$|[a-z]Password$",
+SECRET_KEY = re.compile(r"(^|[_\-.])(pass(word|phrase)?|passwd|pwd|otp|pin|passcode)$|^(pass(word|phrase)?|passwd|pwd|otp|pin)$"
+                        r"|[a-z]Pass(word|phrase)$",
                         re.IGNORECASE)
 LOGIN_FAILURE_STATUS = (400, 401, 403)
 MAX_INSPECTED_ERROR_BODY = 256_000
 _LEAK_PATTERNS = (
     ("traceback", re.compile(r"Traceback \(most recent call last\)")),
-    ("stack-frame", re.compile(r"File \"[^\"]+\.py\", line \d+")),
-    ("debug-page", re.compile(r"DEBUG = True|Werkzeug Debugger|<title>[^<]*\bat /[^<]*</title>")),
+    # bounded pieces, so an error page that echoes the same text thousands of times cannot make the check slow
+    ("stack-frame", re.compile(r"File \"[^\"\n]{1,500}\.py\", line \d+")),
+    ("debug-page", re.compile(r"DEBUG = True|Werkzeug Debugger|<title>[^<]{0,300}\bat /[^<]{0,300}</title>")),
     ("database-error", re.compile(
         r"\b(sqlalchemy\.exc|pymongo\.errors|psycopg2?\.errors?|asyncpg\.exceptions|django\.db\.utils|"
         r"sqlite3\.(Operational|Integrity)Error|MySQLdb\._exceptions|bson\.errors)\b")),
@@ -31,12 +33,25 @@ _LEAK_PATTERNS = (
 _SESSION_COOKIE = re.compile(r"sess|token|auth|jwt|sid|login|remember", re.IGNORECASE)
 
 
-def is_login_attempt(body: Any, form_pairs: Iterable[tuple[str, str]]) -> bool:
-    if any(SECRET_KEY.search(key) and value for key, value in form_pairs):
-        return True
+def _entries(body: Any) -> list[tuple[Any, Any]]:
+    """Login forms are often nested one level ({"user": {"email", "password"}}) or sent as GraphQL
+    variables ({"query", "variables": {"input": {"email", "password"}}}), so those levels count too."""
+    out: list[tuple[Any, Any]] = []
+
+    def take(node: dict, levels: int) -> None:
+        for key, value in node.items():
+            out.append((key, value))
+            if levels > 0 and isinstance(value, dict):
+                take(value, levels if key == "variables" else levels - 1)
+
     if isinstance(body, dict):
-        return any(isinstance(k, str) and SECRET_KEY.search(k) and v not in (None, "") for k, v in body.items())
-    return False
+        take(body, 2)
+    return out
+
+
+def is_login_attempt(body: Any, form_pairs: Iterable[tuple[str, str]]) -> bool:
+    return any(isinstance(k, str) and SECRET_KEY.search(k) and v not in (None, "")
+               for k, v in list(form_pairs) + _entries(body))
 
 
 ACCOUNT_KEY = re.compile(r"^(e?-?mail|user(_?name)?|login|phone|mobile|account|identifier|national_?id)$",
@@ -45,7 +60,7 @@ ACCOUNT_KEY = re.compile(r"^(e?-?mail|user(_?name)?|login|phone|mobile|account|i
 
 def login_account(body: Any, form_pairs: Iterable[tuple[str, str]]) -> str:
     """The account a login attempt names (email, username, phone), lower-cased; "" when there is none."""
-    pairs = list(form_pairs) + (list(body.items()) if isinstance(body, dict) else [])
+    pairs = list(form_pairs) + _entries(body)
     for key, value in pairs:
         if isinstance(key, str) and isinstance(value, (str, int)) and ACCOUNT_KEY.match(key) and str(value):
             return str(value).strip().lower()[:200]

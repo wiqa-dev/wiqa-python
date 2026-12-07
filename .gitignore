@@ -11,3 +11,8 @@ build/
 
 # Downloaded benchmark corpora (licensed separately, not redistributed)
 bench/data/
+
+# The engine is built per platform in CI (see .github/workflows); a local build goes here
+wiqa/_native/
+تجربة-المحرك.md
+.engine/

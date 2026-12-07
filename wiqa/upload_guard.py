@@ -25,8 +25,6 @@ from .detect import Finding
 
 DEFAULT_MAX_UPLOAD = 20_000_000
 SNIFF_BYTES = 64_000  # content checked per file: enough for headers, markup and embedded code
-MAX_PARTS = 200
-MAX_FIELD_LEN = 10_000
 
 _IMAGE = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "avif"}
 _DOCUMENT = {"pdf", "txt", "csv", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "rtf"}
@@ -36,14 +34,82 @@ _PASSIVE_TYPES = ("image/", "audio/", "video/", "application/pdf", "text/plain",
 _SERVER_SCRIPT_EXT = {"php", "php3", "php4", "php5", "php7", "phtml", "phar", "pht", "asp", "aspx", "ashx",
                       "asmx", "jsp", "jspx", "cgi"}
 _SERVER_CONFIG = {".htaccess", "web.config", ".user.ini"}
+_MARKUP_EXT = {"html", "htm", "xhtml", "shtml", "xml", "xsl", "xslt"}
+_MARKUP_TYPE = re.compile(r"text/html|^(?:application|text)/(?:xhtml\+)?xml")
 
 _SERVER_CODE = re.compile(rb"<\?php|<\?=|<%[=@\s]|<jsp:", re.IGNORECASE)
 _MARKUP_START = re.compile(rb"^\s*(?:<!doctype\s+html|<html|<script|<svg|<\?xml|<iframe|<body|<head|<meta"
                            rb"|<object|<embed)", re.IGNORECASE)
-# javascript: only as a link target: the words "javascript:" in a drawing's title are just text
-_ACTIVE_MARKUP = re.compile(rb"<script|<iframe|<object|<embed|<foreignobject|"
-                            rb"<[a-z][^>]*\son[a-z]+\s*=|<[a-z][^>]*\s(?:xlink:)?(?:href|src|action|formaction)"
-                            rb"\s*=\s*[\"']?\s*javascript:", re.IGNORECASE)
+# Elements that run or embed code wherever they appear (x:script covers an XHTML namespace inside XML).
+_ACTIVE_ELEMENT = re.compile(r"<(?:[a-z][\w-]*:)?(?:script|iframe|object|embed|foreignobject)\b", re.IGNORECASE)
+_SCRIPT_IN_IMAGE = re.compile(rb"<script[\s>]", re.IGNORECASE)  # GIF89a/<script> runs if sniffed as HTML
+_LINK_ATTRIBUTE = re.compile(r"^(?:xlink:)?(?:href|src|action|formaction|values|to|from|by)$")
+_HANDLER = re.compile(r"^on[a-z]+$")
+_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:.-")
+_ASCII_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def active_markup(head: bytes) -> bool:
+    """True when markup carries script: an active element, an on* handler, a javascript: link target, or
+    SVG animation that sets one (<set attributeName="onmouseover">). One pass with a small tag reader, so
+    a crafted file cannot make it slow. "javascript:" as plain text (a drawing's title) is not script."""
+    t = head.decode("latin-1")
+    if _ACTIVE_ELEMENT.search(t):
+        return True
+    n = len(t)
+
+    def skip_space(k: int) -> int:
+        while k < n and t[k].isspace():
+            k += 1
+        return k
+
+    i = t.find("<")
+    while 0 <= i < n:
+        if i + 1 >= n or t[i + 1] not in _ASCII_LETTERS:
+            i = t.find("<", i + 1)
+            continue
+        j = i + 1
+        while j < n and t[j] in _NAME_CHARS:
+            j += 1
+        quote = ""
+        while j < n:
+            c = t[j]
+            if quote:
+                if c == quote:
+                    quote = ""
+                j += 1
+                continue
+            if c == ">":
+                break
+            if c in "\"'":
+                quote = c
+                j += 1
+                continue
+            if not c.isspace() and c != "/":
+                j += 1
+                continue
+            start = skip_space(j + 1)
+            k = start
+            while k < n and t[k] in _NAME_CHARS:
+                k += 1
+            name = t[start:k].lower()
+            eq = skip_space(k)
+            if name and eq < n and t[eq] == "=":
+                v = skip_space(eq + 1)
+                if v < n and t[v] in "\"'":
+                    v += 1
+                value = "".join(t[v:v + 40].split()).lower()
+                if _HANDLER.match(name):
+                    return True
+                if _LINK_ATTRIBUTE.match(name) and value.startswith("javascript:"):
+                    return True
+                if name == "attributename" and re.match(r"on[a-z]", value):
+                    return True
+            j = k if k > j + 1 else j + 1
+        i = t.find("<", j) if j < n else -1
+    return False
+
+
 _PHP_IN_BINARY = re.compile(rb"<\?php", re.IGNORECASE)  # 5 bytes: never there by chance in a real photo
 _PROGRAM_MAGIC = (b"MZ", b"\x7fELF")
 
@@ -64,7 +130,9 @@ def parse_multipart(body: bytes, content_type: str) -> tuple[list[tuple[str, str
     delimiter = b"--" + match.group(1).strip().encode("latin-1")
     fields: list[tuple[str, str]] = []
     files: list[Upload] = []
-    for part in body.split(delimiter)[1:MAX_PARTS + 1]:
+    # every part is read, however many: the body itself is bounded by max_upload, and a cap on parts or
+    # on field length would let padding push the real payload past the check
+    for part in body.split(delimiter)[1:]:
         if part.startswith(b"--"):
             break  # closing delimiter
         head, sep, content = part.partition(b"\r\n\r\n")
@@ -78,7 +146,7 @@ def parse_multipart(body: bytes, content_type: str) -> tuple[list[tuple[str, str
         filename = _param(disposition, "filename")
         if filename is None:
             if name is not None:
-                fields.append((name, content[:MAX_FIELD_LEN].decode("utf-8", errors="replace")))
+                fields.append((name, content.decode("utf-8", errors="replace")))
             continue
         files.append(Upload(name or "", filename, str(headers.get("content-type", "")).lower(),
                             content[:SNIFF_BYTES]))
@@ -113,9 +181,9 @@ def check_upload(upload: Upload) -> Finding | None:
     if ext in _SERVER_SCRIPT_EXT and _SERVER_CODE.search(head):
         return Finding("malicious-upload", location, "server-script")
     if ext == "svg" or "svg" in upload.content_type:
-        return Finding("malicious-upload", location, "active-svg") if _ACTIVE_MARKUP.search(head) else None
-    if ext in ("html", "htm", "xhtml", "shtml") or "text/html" in upload.content_type:
-        return Finding("malicious-upload", location, "active-html") if _ACTIVE_MARKUP.search(head) else None
+        return Finding("malicious-upload", location, "active-svg") if active_markup(head) else None
+    if ext in _MARKUP_EXT or _MARKUP_TYPE.search(upload.content_type):
+        return Finding("malicious-upload", location, "active-html") if active_markup(head) else None
     claims_passive = ext in _PASSIVE or upload.content_type.startswith(_PASSIVE_TYPES)
     if claims_passive and _disguised(head, ext):
         return Finding("malicious-upload", location, "disguised")
@@ -125,8 +193,10 @@ def check_upload(upload: Upload) -> Finding | None:
 def _disguised(head: bytes, ext: str) -> bool:
     if _PHP_IN_BINARY.search(head):
         return True  # PHP hidden in a picture: runs if the server ever includes the file
-    if _MARKUP_START.match(head[:2048]) and _ACTIVE_MARKUP.search(head):
+    if _MARKUP_START.match(head[:2048]) and active_markup(head):
         return True  # a web page with script, named like a picture or a document
+    if ext in _IMAGE and _SCRIPT_IN_IMAGE.search(head):
+        return True  # an image that is also a page: runs if a browser ever sniffs it as HTML
     return ext in _IMAGE | _MEDIA | {"pdf"} and head.startswith(_PROGRAM_MAGIC)
 
 

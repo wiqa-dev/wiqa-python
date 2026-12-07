@@ -14,14 +14,13 @@ import subprocess
 import threading
 from typing import Any
 
-from . import context
+from . import _engine, context, stored
 from .detect import Finding
 
 POSIX_META = set(";|&`$()<>\n\r")
 WINDOWS_META = set("&|<>^\n\r%")
 POSIX_OPERATORS = set(";|&()<>\n\r")
 WINDOWS_OPERATORS = set("&|<>\n\r")
-MAX_COMMAND_LEN = 20_000
 _WINDOWS_VARIABLE = re.compile(r"%[^%\s]+%")  # cmd expands %NAME%; a lone % ("50%") is just text
 
 _local = threading.local()
@@ -133,27 +132,18 @@ def _safe_occurrences(words: list[Word], user: str, windows: bool) -> int:
 
 
 def check_shell(command: str, inputs: context.RequestInputs, windows: bool | None = None) -> list[Finding]:
-    """User text in a shell command is safe only if every copy of it is plain data inside one word.
-
-    Each raw copy of the text must be matched by a copy that the shell would see as data inside a single
-    word. Text that the shell splits into several words or operators, or in which $ ` (or % on Windows)
-    would expand, is an injection. Quoting with shlex.quote always passes, even when the text itself
-    contains quotes.
-    """
-    if len(command) > MAX_COMMAND_LEN:
-        return []
+    """Judged by the Rust engine: user text that the shell would split, chain or expand, or an option;
+    or text read back from the database in this request that does (second-order injection)."""
     windows = os.name == "nt" if windows is None else windows
-    words: list[Word] | None = None
-    for user in _shell_candidates(inputs, windows):
-        raw = command.count(user)
-        if raw == 0:
-            continue
-        words = words if words is not None else (_windows_words(command) if windows else _posix_words(command))
-        if _has_meta(user, windows) and _safe_occurrences(words, user, windows) < raw:
-            return [Finding("command-injection", "shell", _describe(user))]
-        if _option_slipped_in(words, user):
-            return [Finding("command-injection", "shell", "option-injection")]
-    return []
+    result = _engine.check_shell(command, _shell_candidates(inputs, windows), windows)
+    if result:
+        return [Finding(*result)]
+    second = stored.second_order(inputs, lambda values: _found(_engine.check_shell(command, values, windows)))
+    return [second] if second else []
+
+
+def _found(result: _engine.Result) -> Finding | None:
+    return Finding(*result) if result else None
 
 
 def _has_meta(user: str, windows: bool) -> bool:
@@ -199,17 +189,9 @@ def check_cmd_list(argv: list[str], inputs: context.RequestInputs) -> list[Findi
 
 
 def check_argv(argv: list[str], inputs: context.RequestInputs) -> list[Finding]:
-    """shell=False: arguments are safe, except an option the user slipped in (git --upload-pack=..., -o file).
-
-    The program name itself is not checked: a user searching for "git" while the app runs git is normal.
-    """
-    user_options = inputs.derived("user-options", lambda strings: {s for s in strings if _looks_like_option(s)})
-    for arg in argv[1:]:
-        if arg == "--":
-            break  # end of options: everything after it is data, whatever it starts with
-        if arg in user_options:
-            return [Finding("command-injection", "exec", "option-injection")]
-    return []
+    """shell=False, judged by the Rust engine: an option the user slipped in (git --upload-pack=..., -o file)."""
+    result = _engine.check_argv([str(a) for a in argv], inputs.strings)
+    return [Finding(*result)] if result else []
 
 
 _OPTION = re.compile(r"^--?[A-Za-z][A-Za-z0-9_.\-]*(=.*)?$", re.DOTALL)

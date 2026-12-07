@@ -18,19 +18,22 @@ import functools
 import inspect
 from typing import Any, Callable, Iterator
 
-from . import context, idor
+from . import context, idor, mass, stored
 from .detect import Finding, regex_risk
 
-MAX_DEPTH = 32
-MAX_NODES = 5_000
+MAX_DEPTH = 256        # the same as the request walk: an operator nested deeper is refused there
+MAX_NODES = 500_000    # a padded filter cannot push the injected operator past the end of the walk
 MIN_JS_TAINT_LEN = 3
 JS_OPERATORS = ("$where", "$function", "$accumulator")
 QUERY_ARGS = ("filter", "update", "pipeline", "replacement")
 METHODS = (
     "find", "find_one", "find_raw_batches", "count_documents", "distinct", "aggregate", "aggregate_raw_batches",
     "update_one", "update_many", "replace_one", "delete_one", "delete_many",
-    "find_one_and_update", "find_one_and_replace", "find_one_and_delete", "watch",
+    "find_one_and_update", "find_one_and_replace", "find_one_and_delete", "watch", "insert_one", "insert_many",
 )
+WRITE_ARGS = ("update", "replacement", "document", "documents")
+RETURNS_DOCUMENT = ("find_one", "find_one_and_update", "find_one_and_replace", "find_one_and_delete")
+CURSOR_METHODS = ("next", "__next__", "__anext__", "to_list")
 _PATCHED = "_wiqa_patched"
 
 
@@ -110,6 +113,9 @@ def _guard(collection: Any, method: str, signature: inspect.Signature, args: tup
         if arg in bound and bound[arg] is not None:
             for finding in check(bound[arg], inputs, f"mongo.{name}.{method}"):
                 inputs.handle(finding)
+    for arg in WRITE_ARGS:
+        if bound.get(arg) is not None:
+            mass.raise_(inputs, mass.check_document(inputs, bound[arg], f"mongo.{name}.{method}"))
     return bound.get("filter")
 
 
@@ -125,6 +131,8 @@ def _wrap(original: Callable, method: str, find_one: Callable | None) -> Callabl
             result = await original(self, *args, **kwargs)
             if plan is not None and plan.inspect_result:
                 idor.mongo_check_doc(plan, result)
+            if method in RETURNS_DOCUMENT:
+                stored.absorb(context.current(), result)
             return result
         return async_wrapper
 
@@ -137,6 +145,8 @@ def _wrap(original: Callable, method: str, find_one: Callable | None) -> Callabl
         result = original(self, *args, **kwargs)
         if plan is not None and plan.inspect_result:
             idor.mongo_check_doc(plan, result)
+        if method in RETURNS_DOCUMENT:
+            stored.absorb(context.current(), result)
         return result
     return wrapper
 
@@ -155,8 +165,25 @@ def patch_class(cls: type) -> bool:
     return True
 
 
+def _watch_cursors() -> None:
+    """Documents read through find()/aggregate() cursors, kept for the second-order check."""
+    for module, attr in (
+        ("pymongo.cursor", "Cursor"), ("pymongo.command_cursor", "CommandCursor"),
+        ("pymongo.synchronous.cursor", "Cursor"), ("pymongo.synchronous.command_cursor", "CommandCursor"),
+        ("pymongo.asynchronous.cursor", "AsyncCursor"),
+        ("pymongo.asynchronous.command_cursor", "AsyncCommandCursor"),
+        ("mongomock.collection", "Cursor"),
+    ):
+        try:
+            cls = getattr(__import__(module, fromlist=[attr]), attr)
+        except (ImportError, AttributeError):
+            continue
+        stored.watch_methods(cls, CURSOR_METHODS)
+
+
 def install() -> list[str]:
     """Patch every MongoDB driver that is importable. Safe to call more than once."""
+    _watch_cursors()
     patched = []
     for module, attr in (
         ("pymongo.collection", "Collection"),

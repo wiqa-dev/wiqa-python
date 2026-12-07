@@ -6,7 +6,10 @@ getaddrinfo for httpx async and aiohttp). It fires only when
     dotted host name they sent), and
   * it resolves to an address that is not public: loopback, private network, link-local (cloud
     metadata at 169.254.169.254), unspecified, reserved or multicast.
-Fetching a public URL the user gave (an avatar, a webhook) never fires, and neither do the app's own
+Redirects are followed too: when the first host came from the user, every hop the HTTP client follows
+(requests, httpx, urllib) is judged, so a public page that answers 302 to 169.254.169.254 is stopped.
+There is no exemption for the Host header: the client writes it, so "Host: 169.254.169.254" would switch
+the check off. Fetching a public URL the user gave (an avatar, a webhook) never fires, and neither do the app's own
 connections to its database or cache (their hosts did not come from the user, and bare names like
 "db" or "redis" are never treated as user hosts). Checking the resolved addresses, not the text, also
 catches tricks like 2130706433, 0x7f.1, or a public name that points at 127.0.0.1.
@@ -21,7 +24,7 @@ import threading
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
-from . import context
+from . import _engine, context
 from .detect import Finding
 
 _HOST = re.compile(r"^[A-Za-z0-9._\-\[\]:]+$")
@@ -37,34 +40,14 @@ def _clean(host: str) -> str:
 
 
 def user_hosts(strings: Iterable[str]) -> set[str]:
-    hosts: set[str] = set()
-    for value in strings:
-        value = value.strip()
-        if not value or len(value) > 2_000:
-            continue
-        if "://" in value or value.startswith("//"):
-            try:
-                host = urlsplit(value if "://" in value else "http:" + value).hostname
-            except ValueError:
-                host = None
-            if host:
-                hosts.add(_clean(host))
-            continue
-        if " " in value or not _HOST.match(value):
-            continue
-        host = value.rsplit(":", 1)[0] if value.count(":") == 1 else value  # host:port
-        host = _clean(host)
-        if _is_ip(host) or _IP_LIKE.match(host) or "." in host:
-            hosts.add(host)
-    return hosts
+    """Hosts named by user values (URLs, host:port, bare hosts and IPs), worked out by the Rust engine."""
+    return _engine.user_hosts([v for v in strings if v])
 
 
 def request_hosts(inputs: context.RequestInputs) -> set[str]:
-    """Hosts the user chose: not from Referer/User-Agent, and never the app's own host name."""
+    """Hosts the user chose: not from Referer, User-Agent, cookies or custom headers."""
     def build(strings: list[str]) -> set[str]:
-        hosts = user_hosts(v for v in strings if v not in inputs.header_values)
-        hosts.discard(inputs.own_host)
-        return hosts
+        return user_hosts(v for v in strings if v not in inputs.header_values)
     return inputs.derived("user_hosts", build)
 
 
@@ -77,26 +60,13 @@ def _is_ip(value: str) -> bool:
 
 
 def classify(address: str) -> str | None:
-    """None for a public address, else why it is internal."""
-    try:
-        ip = ipaddress.ip_address(address.split("%")[0])
-    except ValueError:
-        return None
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if str(ip) in ("169.254.169.254", "fd00:ec2::254", "100.100.100.200"):
-        return "cloud-metadata"
-    if ip.is_loopback:
-        return "loopback"
-    if ip.is_link_local:
-        return "link-local"
-    if ip.is_unspecified:
-        return "unspecified"
-    if ip.is_multicast:
-        return "multicast"
-    if ip.is_private or ip.is_reserved or not ip.is_global:
-        return "private-network"
-    return None
+    """None for a public address, else why it is internal (Rust engine)."""
+    return _engine.classify(address)
+
+
+def _followed(inputs: context.RequestInputs) -> set[str]:
+    """Hosts reached by following a redirect from a user's host, during this request."""
+    return inputs.cache.setdefault("ssrf_followed", set())
 
 
 def check(host: Any, results: Iterable[Any], inputs: context.RequestInputs) -> list[Finding]:
@@ -104,7 +74,8 @@ def check(host: Any, results: Iterable[Any], inputs: context.RequestInputs) -> l
         host = host.decode("idna", errors="replace")
     if not isinstance(host, str):
         return []
-    if _clean(host) not in request_hosts(inputs):
+    name = _clean(host)
+    if name not in request_hosts(inputs) and name not in _followed(inputs):
         return []
     for result in results:
         try:
@@ -151,11 +122,86 @@ async def _create_connection(self: Any, protocol_factory: Any, host: Any = None,
     return await _original_create_connection(self, protocol_factory, host, port, *args, **kwargs)
 
 
+def follow(source: Any, target: Any) -> None:
+    """An HTTP client is about to follow a redirect from source to target (URLs or strings).
+
+    When source's host is the user's (or was itself reached by a redirect from one), target's host is
+    judged like a host the user typed: the next connection to it is checked by the name-resolution hook.
+    """
+    inputs = context.current()
+    if inputs is None:
+        return
+    try:
+        source_host = _clean(urlsplit(str(source)).hostname or "")
+        target_host = _clean(urlsplit(str(target)).hostname or "")
+    except ValueError:
+        return
+    if not target_host or not source_host:
+        return
+    if source_host in request_hosts(inputs) or source_host in _followed(inputs):
+        _followed(inputs).add(target_host)
+        if _is_ip(target_host):  # an IP is connected to without a name lookup in some clients
+            _report(target_host, [(None, None, None, None, (target_host, 0))])
+
+
+def _install_redirects() -> list[str]:
+    done = []
+    try:
+        from requests.sessions import SessionRedirectMixin
+    except ImportError:
+        SessionRedirectMixin = None  # noqa: N806
+    if SessionRedirectMixin is not None and not getattr(SessionRedirectMixin.get_redirect_target, "_wiqa", False):
+        original_target = SessionRedirectMixin.get_redirect_target
+
+        def get_redirect_target(self: Any, resp: Any) -> Any:
+            location = original_target(self, resp)
+            if location:
+                from urllib.parse import urljoin
+                follow(resp.url, urljoin(resp.url, location if isinstance(location, str)
+                                         else location.decode("latin-1")))
+            return location
+        get_redirect_target._wiqa = True  # type: ignore[attr-defined]
+        SessionRedirectMixin.get_redirect_target = get_redirect_target  # type: ignore[method-assign]
+        done.append("requests redirects")
+    try:
+        import httpx
+    except ImportError:
+        httpx = None
+    if httpx is not None:
+        # the method lives on httpx's shared base class, so patch whichever class actually defines it
+        owners = {c for client in (httpx.Client, httpx.AsyncClient) for c in client.__mro__
+                  if "_build_redirect_request" in c.__dict__}
+        for cls in sorted(owners, key=lambda c: c.__name__):
+            original = cls.__dict__.get("_build_redirect_request")
+            if original is None or getattr(original, "_wiqa", False):
+                continue
+
+            def build(self: Any, request: Any, response: Any, _original: Any = original) -> Any:
+                following = _original(self, request, response)
+                follow(request.url, following.url)
+                return following
+            build._wiqa = True  # type: ignore[attr-defined]
+            cls._build_redirect_request = build  # type: ignore[method-assign]
+            done.append(f"httpx.{cls.__name__} redirects")
+    import urllib.request
+    handler = urllib.request.HTTPRedirectHandler
+    if not getattr(handler.redirect_request, "_wiqa", False):
+        original_redirect = handler.redirect_request
+
+        def redirect_request(self: Any, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> Any:
+            follow(req.full_url, newurl)
+            return original_redirect(self, req, fp, code, msg, headers, newurl)
+        redirect_request._wiqa = True  # type: ignore[attr-defined]
+        handler.redirect_request = redirect_request  # type: ignore[method-assign]
+        done.append("urllib redirects")
+    return done
+
+
 def install() -> list[str]:
     if getattr(socket.getaddrinfo, "_wiqa", False):
-        return []
+        return _install_redirects()
     _getaddrinfo._wiqa = True  # type: ignore[attr-defined]
     socket.getaddrinfo = _getaddrinfo
     asyncio.base_events.BaseEventLoop.getaddrinfo = _loop_getaddrinfo  # type: ignore[method-assign]
     asyncio.base_events.BaseEventLoop.create_connection = _create_connection  # type: ignore[method-assign]
-    return ["socket.getaddrinfo", "asyncio getaddrinfo", "asyncio create_connection"]
+    return ["socket.getaddrinfo", "asyncio getaddrinfo", "asyncio create_connection"] + _install_redirects()

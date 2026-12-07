@@ -140,6 +140,39 @@ _TEXT = {
         "fix_ar": "لو ده تكامل حقيقي (بوابة دفع مثلًا) ضيف الموقع في trusted_origins. "
                   "وإلا خلّي الكوكيز SameSite=Lax، واستخدم CSRF token أو توكن في الـ Authorization header.",
     },
+    "open-redirect": {
+        "ar": "التطبيق كان هيحوّل الزائر لموقع تاني اختاره اللي باعت الطلب ({detail}). المهاجم يبعت رابط لموقعك "
+              "الحقيقي يودّي الضحية على نسخة مزيفة منه، أو يسرق كود تسجيل الدخول.",
+        "en": "The app was about to send the visitor to another site that the request chose ({detail}). An attacker "
+              "sends a link to your real site that lands the victim on a fake copy of it, or steals a sign-in code.",
+        "fix_ar": "حوّل بس لمسارات جوه موقعك (لازم تبدأ بـ / ومش بـ // أو /\\)، أو قارن العنوان بقايمة مواقع مسموحة. "
+                  "لو في موقع خارجي لازم تحوّل له حطه في redirect_hosts.",
+    },
+    "mass-assignment": {
+        "ar": "الطلب بعت قيمة لحقل حساس ({detail}) والتطبيق حفظها في الداتابيز زي ما هي. كده أي مستخدم يقدر يدّي "
+              "نفسه صلاحيات أدمن أو رصيد أو يأكد حسابه من غير ما يأكده.",
+        "en": "The request sent a value for a sensitive field ({detail}) and the app saved it as is. Any user can "
+              "make themselves an admin, add balance, or mark their account verified.",
+        "fix_ar": "متحفظش الـ body كله (User(**data) أو update(data)). اختار الحقول اللي المستخدم مسموح له يغيّرها "
+                  "بالاسم (name, email...) وسيب الحقول الحساسة السيرفر هو اللي يحددها.",
+    },
+    "second-order-injection": {
+        "ar": "نص كان متخزن في الداتابيز (اتكتب في طلب قبل كده) دخل في أمر {location} وغيّر شكله ({detail}). "
+              "ده هجوم متأجل: المهاجم خزّنه الأول ومستني التطبيق يستخدمه.",
+        "en": "Text stored in the database (written by an earlier request) went into a {location} statement and "
+              "changed its structure ({detail}). This is a delayed attack: it was saved first and fired when the "
+              "app used it.",
+        "fix_ar": "اعتبر أي حاجة جاية من الداتابيز زي كلام المستخدم بالظبط: استخدم parameters (? أو %s) دايمًا، "
+                  "حتى لو القيمة من الداتابيز بتاعتك.",
+    },
+    "oversized-input": {
+        "ar": "الطلب ده كبير أو متداخل بشكل مش طبيعي ({detail}) لدرجة إنه ميتفحصش كله. المهاجمين بيعملوا كده "
+              "عشان يدفنوا الهجمة في آخر الطلب ورا آلاف القيم.",
+        "en": "This request is so large or so deeply nested ({detail}) that it cannot be inspected whole. "
+              "Attackers do this to bury a payload behind thousands of values.",
+        "fix_ar": "حط حد لحجم الطلب في السيرفر (client_max_body_size في nginx أو DATA_UPLOAD_MAX_MEMORY_SIZE في "
+                  "Django). لو عندك endpoint بيستقبل بيانات ضخمة فعلًا، استقبلها كملف.",
+    },
 }
 
 

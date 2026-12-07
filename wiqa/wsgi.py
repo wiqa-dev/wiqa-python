@@ -59,12 +59,15 @@ class WiqaWSGIMiddleware:
         cross_site: str = "log",
         trusted_origins: Iterable[str] | None = None,
         events_file: str | None = None,
+        redirect_hosts: Iterable[str] | None = None,
+        mass_assignment: str = "log",
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
-                             max_upload, cross_site, trusted_origins, events_file)
+                             max_upload, cross_site, trusted_origins, events_file,
+                             redirect_hosts, mass_assignment)
 
     @property
     def mode(self) -> str:
@@ -90,7 +93,7 @@ class WiqaWSGIMiddleware:
             engine.record_attack(ip, path, ref)
             return _respond(start_response, *engine.blocked_response(cross, ref))
 
-        body, form_pairs, uploads = _buffer_body(environ, engine.max_body, engine.max_upload)
+        body, form_pairs, uploads, too_large = _buffer_body(environ, engine.max_body, engine.max_upload)
         form_pairs = form_pairs + [(f"{u.field}.filename", u.filename) for u in uploads]
         login_attempt = is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
@@ -99,6 +102,8 @@ class WiqaWSGIMiddleware:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
         findings = engine.scan_request(query_pairs, body, form_pairs) + engine.scan_uploads(uploads)
+        if too_large:
+            findings.append(Finding("oversized-input", "body", "too-large"))
         for finding in findings:
             engine.report(finding, path, ip, ref)
         if findings and engine.mode == "block":
@@ -111,15 +116,16 @@ class WiqaWSGIMiddleware:
         if engine.guard_queries:
             raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
             inputs = context.collect(query_pairs, body, form_pairs, path, raw_headers)
-            inputs.mode = engine.mode
 
             def report(finding: Finding) -> None:
                 nonlocal attacked
                 attacked = True
                 engine.report(finding, path, ip, ref)
 
-            inputs.report = report
-            inputs.notice = lambda finding: engine.notice(finding, path, ip, ref)
+            oversized = engine.prepare(inputs, report, path, ip, ref)
+            if oversized is not None and engine.mode == "block":
+                engine.record_attack(ip, path, ref)
+                return _respond(start_response, *engine.blocked_response(oversized, ref))
             token = context.activate(inputs)
 
         held = _HeldResponse(start_response)
@@ -133,6 +139,11 @@ class WiqaWSGIMiddleware:
                 return _respond(start_response, *engine.blocked_response(blocked.finding, ref))
             if inputs is not None and inputs.blocked is not None and not held.sent:
                 _close(result)  # drop the app's own (usually 500) answer
+                return _respond(start_response, *engine.blocked_response(inputs.blocked, ref))
+            location = next((v for k, v in held.headers or [] if k.lower() == "location"), None)
+            if (location is not None and inputs is not None and not held.sent
+                    and engine.redirect_blocked(location, inputs)):
+                _close(result)
                 return _respond(start_response, *engine.blocked_response(inputs.blocked, ref))
             status = held.status
             if held.headers is not None:
@@ -219,33 +230,66 @@ def _text(value: str) -> str:
 
 
 def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
-                 ) -> tuple[Any, list[tuple[str, str]], list[Upload]]:
-    """Read a JSON, form or multipart body once and put it back as a fresh stream for the app."""
+                 ) -> tuple[Any, list[tuple[str, str]], list[Upload], bool]:
+    """Read the body once and put it back as a fresh stream for the app.
+
+    Returns (body, form_pairs, uploads, too_large), like the ASGI middleware: body is the parsed JSON or
+    the text of any other body. A JSON or form body over max_body is not judged and too_large is True.
+    """
     content_type = environ.get("CONTENT_TYPE", "").lower()
     is_json = "json" in content_type
     is_form = "application/x-www-form-urlencoded" in content_type
     is_multipart = "multipart/form-data" in content_type
-    if not (is_json or is_form or is_multipart):
-        return None, [], []
+    limit = max_upload if is_multipart else max_body
     try:
         length = int(environ.get("CONTENT_LENGTH") or 0)
     except ValueError:
-        return None, [], []
-    if length <= 0 or length > (max_upload if is_multipart else max_body):
-        return None, [], []
-
-    raw = environ["wsgi.input"].read(length)
+        length = 0
+    stream = environ.get("wsgi.input")
+    if stream is None:
+        return None, [], [], False
+    if length <= 0:
+        if not environ.get("wsgi.input_terminated"):
+            return None, [], [], False  # no length and no end marker: reading could block
+        raw = stream.read(limit + 1)  # chunked body, the server marks its end
+        if len(raw) > limit:
+            environ["wsgi.input"] = _Rejoined(raw, stream)
+            return None, [], [], is_json or is_form
+    elif length > limit:
+        return None, [], [], is_json or is_form
+    else:
+        raw = stream.read(length)
     environ["wsgi.input"] = io.BytesIO(raw)
     environ["CONTENT_LENGTH"] = str(len(raw))
-    if is_json:
-        try:
-            return json.loads(raw), [], []
-        except (ValueError, UnicodeDecodeError):
-            return None, [], []  # invalid JSON is the app's problem to reject, not ours
-    if is_multipart:
-        fields, uploads = parse_multipart(raw, environ.get("CONTENT_TYPE", ""))
-        return None, fields, uploads
-    return None, parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True), []
+    from .middleware import _parse  # local: one parser for both middlewares
+
+    body, fields, uploads = _parse(raw, environ.get("CONTENT_TYPE", "").encode("latin-1"), is_json, is_form, is_multipart)
+    return body, fields, uploads, False
+
+
+class _Rejoined(io.RawIOBase):
+    """What was read so far, then the rest of the original stream."""
+
+    def __init__(self, head: bytes, rest: Any) -> None:
+        self._head = io.BytesIO(head)
+        self._rest = rest
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:  # type: ignore[override]
+        data = self._head.read(size)
+        if size is None or size < 0:
+            return data + self._rest.read()
+        if len(data) < size:
+            data += self._rest.read(size - len(data))
+        return data
+
+    def readline(self, size: int = -1) -> bytes:  # type: ignore[override]
+        line = self._head.readline(size)
+        if line.endswith(b"\n") or (size is not None and 0 <= size <= len(line)):
+            return line
+        return line + self._rest.readline(-1 if size is None or size < 0 else size - len(line))
 
 
 def _respond(start_response: StartResponse, status: int, headers: list[tuple[str, str]],

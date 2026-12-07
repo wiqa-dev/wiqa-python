@@ -53,4 +53,4 @@ def test_deep_nesting_does_not_crash():
     for _ in range(500):
         node["x"] = {}
         node = node["x"]
-    assert scan_json(root) == []
+    assert [(f.kind, f.detail) for f in scan_json(root)] == [("oversized-input", "too-deep")]

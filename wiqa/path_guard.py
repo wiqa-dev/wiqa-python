@@ -19,11 +19,12 @@ import threading
 from typing import Any, Callable
 from urllib.parse import unquote
 
-from . import context
+from . import _engine, context
 from .detect import Finding
 
 _DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
 _SEPARATORS = re.compile(r"[\\/]")
+_PATH_USER = re.compile(r"\x00|\.\.|^[/\\~]|^[A-Za-z]:[\\/]|%")  # user text that can make a path escape
 _local = threading.local()
 _originals: dict[str, Callable[..., Any]] = {}
 
@@ -56,25 +57,70 @@ def _inside(path: str, folder: str) -> bool:
 
 
 def check(path: str, inputs: context.RequestInputs) -> list[Finding]:
-    for user in inputs.derived("path_suspects", suspects):
-        index = path.find(user)
-        if index == -1:
-            continue
-        if "\x00" in user:
-            return [Finding("path-traversal", "file", "null-byte")]
-        base = path[:index]
-        if not base:
-            if ".." in _SEPARATORS.split(user):
-                return [Finding("path-traversal", "file", "dot-dot")]
-            if os.path.normpath(path) == os.path.normpath(user) and len(user.strip("/\\~")) > 0:
-                # the user chose the whole path (open(user_value)); a user value that only happens to be a
-                # prefix ("/home" while the app opens /home/app/config.json) is not enough
-                return [Finding("path-traversal", "file", "absolute-path")]
-            continue
-        folder = base if base.endswith(("/", "\\")) else os.path.dirname(base)
-        if not _inside(path, folder):
-            return [Finding("path-traversal", "file", "dot-dot" if ".." in user else "absolute-path")]
-    return []
+    """Judged by the Rust engine: user text that makes the path leave the folder the app meant."""
+    users = inputs.derived("path_users", lambda strings: [v for v in strings if _PATH_USER.search(v)])
+    if not users:
+        return []
+    result = _engine.check_path(path, users)
+    if result:
+        return [Finding(*result)]
+    finding = _joined_escape(path, users) or _chosen_whole(path, users)
+    return [finding] if finding else []
+
+
+_LONG_PREFIX = re.compile(r"^[\\/]{2}[?.][\\/]")  # \\?\C:\... and //./C:/... name the same file as C:\...
+_ABSOLUTE = re.compile(r"^[/\\]|^[A-Za-z]:[/\\]")
+_PATH_MARKS = re.compile(r"[/\\~.]")
+
+
+def _canonical(value: str) -> str:
+    r"""One spelling of a path, so C:/a\b, c:\A\b and \\?\C:\a\b compare equal on Windows."""
+    plain = _LONG_PREFIX.sub("", value)
+    if os.name == "nt":
+        return os.path.normcase(os.path.abspath(plain))
+    return os.path.abspath(plain)
+
+
+def _chosen_whole(path: str, users: list[str]) -> Finding | None:
+    r"""os.path.join(folder, user) with an absolute user value drops the folder, and Path.resolve() or
+    abspath() rewrite the slashes ("C:/Windows/win.ini" opens as C:\Windows\win.ini), so the user's text is
+    no longer in the path. An absolute user value that names the very file being opened is the attack."""
+    try:
+        target = _canonical(path)
+    except (ValueError, OSError):
+        return None
+    for value in users:
+        for variant in {value, unquote(value)}:
+            if not _ABSOLUTE.match(variant) or not _PATH_MARKS.sub("", variant):
+                continue
+            try:
+                chosen = _canonical(variant)
+            except (ValueError, OSError):
+                continue
+            # a rooted value with no drive (/Users/x) lands on whichever drive the folder is on
+            same = chosen == target or (os.name == "nt" and not _DRIVE.match(_LONG_PREFIX.sub("", variant))
+                                        and chosen[2:] == target[2:])
+            if same:
+                return Finding("path-traversal", "file", "absolute-path")
+    return None
+
+
+def _joined_escape(path: str, users: list[str]) -> Finding | None:
+    """os.path.normpath / Path.resolve turn "uploads/../../etc/passwd" into "/etc/passwd", so the user's
+    text is no longer in the path. A value that climbs out and whose remaining tail ends the path is the
+    same attack. "a/../b" stays inside after normalising and never fires."""
+    import posixpath
+
+    target = "/" + path.replace("\\", "/")
+    for value in users:
+        for variant in {value, unquote(value)}:
+            normal = posixpath.normpath(variant.replace("\\", "/"))
+            if not normal.startswith("../"):
+                continue
+            tail = re.sub(r"^(\.\./)+", "", normal)
+            if tail and target.endswith("/" + tail):
+                return Finding("path-traversal", "file", "dot-dot")
+    return None
 
 
 def _check(target: Any) -> None:

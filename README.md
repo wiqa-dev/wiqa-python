@@ -8,9 +8,9 @@
 
 Wiqa is an open-source security layer that runs *inside* your app, not in front of it. It sees the request, and it also sees the exact query your code is about to send to the database, so it can tell "someone tried" apart from "the attack actually reached your database". It explains every finding in Arabic and English. Nothing leaves your server.
 
-This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy or the Django ORM**. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
+This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy, the Django ORM, psycopg, asyncpg or PyMySQL**. The checks run in the same Rust engine as [wiqa-node](https://github.com/wiqa-dev/wiqa-node), so both libraries give the same answer for the same input. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.8). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.10). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -32,15 +32,20 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 | Disguised uploads | `avatar.jpg` that is really a page with `<script>`, an SVG with `onload=`, `shell.php` | Steals the account of whoever opens it, or runs on the server |
 | Cross-site requests (CSRF, logged by default) | Another site makes a signed-in user's browser post to `/transfer` | Acts as the user without them knowing |
 | JWT misuse (warning) | `"secret"` as the key, `verify_signature: False`, `alg: none` | Forged tokens, sign in as anyone |
+| Open redirect | `/login?next=//evil.example` | Your own link sends visitors to a fake copy of your site, which takes their password or OAuth code |
+| Mass assignment (logged by default) | `{"name": "Ali", "role": "admin"}` saved with `User(**body)` | A user makes themself an admin or tops up their own balance |
+| Second-order injection | A user named `x' OR 1=1--`, stored safely, later put into SQL by hand | The attack runs later, from a request that looks clean |
 
 ## How it decides (and why Arabic text is safe)
 
 1. **Request check:** every query-string, form and JSON value is scanned for XSS, ReDoS and MongoDB operators.
 2. **Query check:** Wiqa hooks pymongo/Motor, SQLAlchemy and Django's database connections, plus `subprocess`/`os.system`, file opens and outbound name resolution. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
 
+3. **Everything the user can send counts:** query, form, JSON and text bodies, cookies, custom `X-` headers and uploaded file names, plus the same values trimmed, lower-cased, base64-decoded or parsed as JSON. No length or count limit exists for an attacker to pad past: the whole request is read up to `max_body` (8 MB), and a request bigger or deeper than Wiqa can read is reported as `oversized-input` instead of being passed on unread.
+
 A finding at step 2 is confirmed: the attack reached your database, a shell command, a file path or an outbound connection. Parameterized SQL and app-written operators never trigger it, whatever the user typed.
 
-**False-positive test:** 84,344 real Arabic texts (Tatoeba in Modern Standard, Egyptian and Moroccan Arabic, 1,040 Arabic Wikipedia articles, 11,967 Arabic names from Wikidata) went through every check. **0 were flagged.** About 36 µs per text for all checks. Reproduce it with `python -m bench.arabic_false_positives`.
+**False-positive test:** 84,344 real Arabic texts (Tatoeba in Modern Standard, Egyptian and Moroccan Arabic, 1,040 Arabic Wikipedia articles, 11,967 Arabic names from Wikidata) went through every check. **0 were flagged.** About 0.2 ms per text for the 30 or so checks run on each one. Reproduce it with `python -m bench.arabic_false_positives`.
 
 ## Install and use
 
@@ -81,6 +86,9 @@ That is all. The database guards install themselves for whichever drivers are pr
 - `block`: the request gets `403` before the query reaches the database, even if your code catches exceptions with `try/except Exception`.
 - `on_finding=callback`: called as `callback(finding, path)` for each finding, to send it to your own alerts.
 - `guard_queries=False`: request checks only.
+- `redirect_hosts=["pay.example.com", ".example.com"]`: other sites the app may send visitors to (a leading dot allows every subdomain). See [Open redirects](#open-redirects).
+- `mass_assignment="log"`: `"block"` refuses the write in `block` mode, `"off"` turns the check off. See [Mass assignment](#mass-assignment).
+- `max_body=8_000_000`: the largest JSON or form body that is read and judged. A bigger one is reported as `oversized-input` (and refused in `block`).
 
 ### What a blocked user sees
 
@@ -153,6 +161,18 @@ Raw values (passwords, search text) are never logged. No dependencies, no networ
 
 A finding needs a method that changes things (POST, PUT, PATCH, DELETE), this site's cookies, no `Authorization` header, and the **browser itself** saying the request came from another site (`Sec-Fetch-Site: cross-site`, or an `Origin` of another site). Integrations and webhooks between servers, mobile apps, your own subdomains, token-based APIs and `Origin: null` are never judged. By default it is only **logged**, because some real flows look like this (a payment page posting back through the browser). Add those to `trusted_origins=["https://accept.paymob.com"]`, and once the log is clean switch on `cross_site="block"`.
 
+### Open redirects
+
+Wiqa reads the `Location` header the app is about to send the way a browser reads it, so `//evil.example`, `/\evil.example`, `https:evil.example`, `https:///evil.example`, `https://shop.test@evil.example`, and tabs or new lines inside the address all count as evil.example. A redirect is a finding only when it leaves this site for a host the user typed that is not in `redirect_hosts`. Redirects the app builds itself (to its login page, to a payment provider it names) never fire. A `javascript:` or `data:` address built from user text is a finding too.
+
+### Mass assignment
+
+`User(**request.json)`, `user.update(data)` or `{"$set": body}` let a client add a field the form never had. Wiqa looks at the write itself (SQL `INSERT`/`UPDATE` parameters through every SQL driver above, MongoDB inserts and updates): a privileged field (role, admin and staff flags, verified flags, balance and credit, plan and tier, permissions) written with the exact value the request sent for it is a finding. When the app sets the field itself (`role="user"` after reading the body), the value is the app's and nothing fires. Admins (`set_user(..., admin=True)`) are never flagged. Logged by default; `mass_assignment="block"` refuses the write in `block` mode.
+
+### Second-order injection
+
+An attack can be stored safely with bound parameters and go off later, when the app reads it back and puts it into SQL or a shell command by hand. The request that triggers it carries nothing suspicious. While a request runs, risky text the app reads back from its database (SQLAlchemy, Django, psycopg, asyncpg and PyMySQL rows; MongoDB documents) is kept for that request only and judged like user input. Stored text used safely, ordinary names and Arabic text never fire.
+
 ### Monthly report in Arabic
 
 ```python
@@ -173,7 +193,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 186 tests
+.venv/bin/python -m pytest -q            # 292 tests
 ```
 
 ## What it does not do (yet)
@@ -183,7 +203,9 @@ python -m venv .venv
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
 - IDOR: MongoDB `find()` cursors by id, SQLAlchemy bulk `update()`/`delete()` statements and raw SQL are not checked yet; `find_one`, ORM objects and Django models are.
-- SSRF: the host the user sent is checked after DNS. A public URL that **redirects** to an internal address is not caught yet: turn redirects off (`follow_redirects=False`) for user URLs. `uvloop` resolution is not hooked. Hosts in `Referer`/`User-Agent` and the request's own `Host` are never treated as user-chosen. IDOR checks `find_one` and single-document writes, not `find()` lists or aggregations.
+- SSRF: the host the user sent is checked after DNS, and redirects that `requests`, `httpx` and `urllib` follow are checked hop by hop, so a public URL that redirects to an internal address is stopped. Other HTTP clients' redirects and `uvloop` resolution are not hooked. Hosts in `Referer`/`User-Agent` are never treated as user-chosen.
+- Open redirects are judged on the `Location` header. A redirect done in the page itself (a meta refresh, `window.location` in script) is not.
+- Wheels are built for Linux (x86_64 and ARM64, glibc 2.28 or newer), macOS (Intel and Apple Silicon) and Windows x64. On Alpine Linux (musl) or another platform, build [wiqa-engine](https://github.com/wiqa-dev/wiqa-engine) with `cargo build --release` and set `WIQA_ENGINE_LIB` to the library.
 - XSS is detected in the **input**. It does not encode your output, so keep escaping in your templates.
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
 - A field that legitimately accepts HTML or regex (a code editor, a rich-text body) will be flagged by the request check. Use `monitor` first and see.
@@ -200,7 +222,8 @@ python -m venv .venv
 - **Done in 0.7:** login brute force, leaked error pages, cookie/CORS/DEBUG warnings.
 - **Done in 0.8:** unsafe deserialization, weak password hashing, JWT misuse.
 - **Done in 0.9:** disguised uploads, cross-site requests, psycopg/asyncpg/PyMySQL, the Arabic monthly report.
-- **Next:** real-world runs, an optional dashboard, WhatsApp alerts, Node.js.
+- **Done in 0.10:** the checks moved to the Rust engine shared with [wiqa-node](https://github.com/wiqa-dev/wiqa-node); open redirects, mass assignment and second-order injection; SSRF through redirects; cookies, custom headers, text bodies, base64 and JSON inside values; no size limit left for padding to hide an attack behind.
+- **Next:** real-world runs, an optional dashboard, WhatsApp alerts.
 
 ## Security
 
@@ -216,7 +239,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 وِقاء طبقة حماية مفتوحة المصدر بتتركّب جوه تطبيقك، مش قدامه. بتشوف الطلب، وبتشوف كمان الـquery اللي الكود بتاعك هيبعتها للداتابيز بالظبط. عشان كده بتفرّق بين "حد حاول" و"الهجمة وصلت فعلًا للداتابيز". وبتشرح كل حاجة بالعربي. وبيانات عملائك عمرها ما بتخرج من سيرفرك.
 
-الريبو ده هو مكتبة بايثون لـ **FastAPI وFlask وDjango** مع **MongoDB** (pymongo وMotor) و**SQL عن طريق SQLAlchemy أو الـ ORM بتاع Django**.
+الريبو ده هو مكتبة بايثون لـ **FastAPI وFlask وDjango** مع **MongoDB** (pymongo وMotor) و**SQL عن طريق SQLAlchemy أو الـ ORM بتاع Django أو psycopg أو asyncpg أو PyMySQL**. والفحص نفسه بيتعمل في نفس محرك Rust اللي بتستخدمه مكتبة Node، فالاتنين بيدّوا نفس الحكم على نفس المدخل.
 
 ### بتمسك إيه
 
@@ -232,6 +255,10 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 - **تخمين الباسورد** (`login_limit`)، وصفحات الخطأ اللي بتطلّع أسرار الكود، وإعدادات خطر زي cookie من غير HttpOnly أو DEBUG شغال.
 - **ملفات متنكرة**: صورة هي في الحقيقة صفحة فيها كود، أو SVG فيه سكريبت، أو ملف PHP.
 - **طلب من موقع تاني باسم المستخدم** (CSRF): بيتسجل بس افتراضيًا عشان التكاملات، وتقدر تشغّل المنع بـ `cross_site="block"`.
+- **Open redirect**: لينك على موقعك زي `/login?next=//evil.example` بيودّي الزائر على نسخة مزيفة من موقعك. وِقاء بتقرا العنوان زي ما المتصفح بيقراه، وتقدر تسمح بمواقع معينة بـ `redirect_hosts`.
+- **Mass assignment**: يوزر يبعت `"role": "admin"` أو `"balance"` في فورم التسجيل والكود بيحفظ الـ body زي ما هو. بيتسجل في اللوج افتراضيًا، وتقدر تمنعه بـ `mass_assignment="block"`.
+- **Second-order injection**: هجمة اتخزنت في الداتابيز بأمان، وبعدين الكود قراها وحطها في SQL أو أمر بإيده. وِقاء بتمسكها وقت ما تتنفذ.
+- **مفيش حد أقصى للطول أو العدد** يقدر المهاجم يعدّيه بحشو الطلب: الطلب كله بيتقري لحد 8 ميجا، واللي أكبر من كده بيتسجل كهجمة.
 - **تقرير شهري بالعربي** لصاحب الموقع: `python -m wiqa.report events.jsonl --site "اسم الموقع"`.
 - **pickle أو yaml** على بيانات جاية من اليوزر (بتتمنع)، و**باسورد متخزن بـ md5**، و**JWT بـ secret ضعيف أو من غير تحقق من التوقيع** (تحذير في اللوج).
 
@@ -243,8 +270,6 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 سطرين: `app.add_middleware(WiqaMiddleware, mode="monitor")` في FastAPI، أو `app.wsgi_app = WiqaWSGIMiddleware(app.wsgi_app, mode="monitor")` في Flask، أو `application = WiqaWSGIMiddleware(get_wsgi_application(), mode="monitor")` في Django. ابدأ بـ `monitor`: بيسجّل بس، ومش بيغيّر حاجة لمستخدمينك. ولما تطمّن، حوّل لـ `block`. القيم الحساسة زي الباسوردات عمرها ما بتتكتب في اللوج.
 
-### اللي لسه مش بتعمله
-
 ### الرسالة والحظر
 
 في `block` المستخدم بيشوف رسالة قصيرة في `detail` ورقم مرجع (`reference`)، والشرح والحل بيفضلوا في اللوج بس. تقدر تغيّر الرسالة بـ `block_message="..."`.
@@ -253,7 +278,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 ### اللي لسه مش بتعمله
 
-SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg وPyMySQL، لكن مش sqlite3 المباشر. والـ SSRF مش بيمسك الرابط اللي بيعمل redirect لعنوان داخلي لسه. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
+SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg وPyMySQL، لكن مش sqlite3 المباشر. والـ SSRF بقى بيمسك الرابط اللي بيعمل redirect لعنوان داخلي مع requests وhttpx وurllib. وفيه نسخ جاهزة لـ Linux وmacOS وWindows، أما Alpine فلازم تبني المحرك بنفسك. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
 
 لو لقيت ثغرة في وِقاء نفسها، شوف [SECURITY.md](SECURITY.md).
 
