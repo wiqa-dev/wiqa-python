@@ -10,11 +10,15 @@ import ipaddress
 import json
 import logging
 import secrets
-from typing import Any, Callable, Mapping
+import threading
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterable, Mapping
 
-from . import ban, mongo_guard, response_guard, sql_guard
+from . import ban, cross_site, mongo_guard, response_guard, sql_guard, upload_guard
 from .detect import Finding, scan_form, scan_json, scan_query
 from .messages import explain
+
+cross_site_module = cross_site
 
 MODES = ("monitor", "block")
 DEFAULT_MAX_BODY = 1_000_000
@@ -34,9 +38,9 @@ PROXY_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "x-real-ip")
 
 def install_guards() -> list[str]:
     """Patch the database layers that are installed. Idempotent; returns what was newly patched."""
-    from . import command_guard, django_guard, path_guard, ssrf_guard, unsafe_guard  # local: Django is heavy
+    from . import command_guard, django_guard, driver_guard, path_guard, ssrf_guard, unsafe_guard  # local: heavy
 
-    return (mongo_guard.install() + sql_guard.install() + django_guard.install()
+    return (mongo_guard.install() + sql_guard.install() + django_guard.install() + driver_guard.install()
             + command_guard.install() + path_guard.install() + ssrf_guard.install() + unsafe_guard.install())
 
 
@@ -60,9 +64,15 @@ class Engine:
         login_minutes: float = DEFAULT_LOGIN_MINUTES,
         hide_errors: bool = True,
         trusted_proxies: int = 1,
+        max_upload: int = upload_guard.DEFAULT_MAX_UPLOAD,
+        cross_site: str = "log",
+        trusted_origins: Iterable[str] | None = None,
+        events_file: str | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+        if cross_site not in cross_site_module.CROSS_SITE_MODES:
+            raise ValueError(f"cross_site must be one of {cross_site_module.CROSS_SITE_MODES}, got {cross_site!r}")
         self.mode = mode
         self.max_body = max_body
         self.logger = logger or logging.getLogger("wiqa")
@@ -77,6 +87,11 @@ class Engine:
         self.login_sprays = ban.BanList(login_limit * LOGIN_SPRAY_FACTOR if login_limit else None, login_minutes)
         self.hide_errors = hide_errors
         self.trusted_proxies = max(1, trusted_proxies)
+        self.max_upload = max_upload
+        self.cross_site = cross_site
+        self.trusted_origins = cross_site_module.normalize_origins(trusted_origins)
+        self.events_file = events_file
+        self._events_lock = threading.Lock()
         self._warned: set[str] = set()
         if guard_queries:
             install_guards()
@@ -121,6 +136,36 @@ class Engine:
         findings.extend(scan_form(form_pairs))
         return findings
 
+    def scan_uploads(self, uploads: list[upload_guard.Upload]) -> list[Finding]:
+        return upload_guard.check_uploads(uploads)
+
+    def cross_site_check(self, method: str, headers: Mapping[str, str], path: str, ip: str | None,
+                         ref: str) -> Finding | None:
+        """A forged cross-site request. Returned only when it must be blocked; otherwise just logged."""
+        if self.cross_site == "off":
+            return None
+        finding = cross_site_module.check(method, headers, self.trusted_origins)
+        if finding is None:
+            return None
+        if self.cross_site == "block" and self.mode == "block":
+            return finding
+        self._log_event(finding, path, ip, ref)
+        return None
+
+    # ---- events file (for the monthly report) ----
+
+    def _event(self, action: str, kind: str, detail: str, path: str, ip: str | None, ref: str) -> None:
+        if not self.events_file:
+            return
+        line = json.dumps({"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "action": action,
+                           "kind": kind, "detail": detail, "path": path[:300], "ip": ip or "-", "ref": ref},
+                          ensure_ascii=False)
+        try:
+            with self._events_lock, open(self.events_file, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except OSError as error:  # a full disk must not take the app down
+            self.logger.error("wiqa: cannot write events_file %s: %s", self.events_file, error)
+
     # ---- outcomes ----
 
     def report(self, finding: Finding, path: str, ip: str | None, ref: str) -> None:
@@ -130,6 +175,7 @@ class Engine:
             self.mode, finding.kind, path, finding.location, finding.detail, ip or "-", ref,
             text["ar"], text["fix_ar"],
         )
+        self._event("blocked" if self.mode == "block" else "seen", finding.kind, finding.detail, path, ip, ref)
         if self.on_finding is not None:
             self.on_finding(finding, path)
 
@@ -140,6 +186,7 @@ class Engine:
             action = "banned" if self.mode == "block" else "would-ban"
             self.logger.warning("wiqa %s %s ip=%s minutes=%s ref=%s (after %s attacks)",
                                 self.mode, action, ip, minutes, ref, self.bans.ban_after)
+            self._event(action, "ban", str(minutes), path, ip, ref)
 
     def ban_seconds_left(self, ip: str | None) -> float:
         """Seconds left when this client is banned and bans are enforced (block mode), else 0."""
@@ -233,6 +280,7 @@ class Engine:
         text = explain(finding)
         self.logger.warning("wiqa %s %s %s op=%s ip=%s ref=%s | %s | الحل: %s",
                             self.mode, finding.kind, path, finding.detail, ip or "-", ref, text["ar"], text["fix_ar"])
+        self._event("warning", finding.kind, finding.detail, path, ip, ref)
         if self.on_finding is not None:
             self.on_finding(finding, path)
 

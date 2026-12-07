@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import parse_qsl
 
 from . import context
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, Engine, install_guards
 from .detect import Finding
+from .upload_guard import DEFAULT_MAX_UPLOAD, Upload, parse_multipart
 from .response_guard import MAX_INSPECTED_ERROR_BODY, is_https, is_login_attempt, login_account
 
 Scope = dict[str, Any]
@@ -54,11 +55,16 @@ class WiqaMiddleware:
         login_minutes: float = DEFAULT_LOGIN_MINUTES,
         hide_errors: bool = True,
         trusted_proxies: int = 1,
+        max_upload: int = DEFAULT_MAX_UPLOAD,
+        cross_site: str = "log",
+        trusted_origins: Iterable[str] | None = None,
+        events_file: str | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
-                             login_limit, login_minutes, hide_errors, trusted_proxies)
+                             login_limit, login_minutes, hide_errors, trusted_proxies,
+                             max_upload, cross_site, trusted_origins, events_file)
 
     @property
     def mode(self) -> str:
@@ -83,7 +89,15 @@ class WiqaMiddleware:
             return
 
         query_pairs = _query_pairs(scope)
-        receive, body, form_pairs = await _buffer_body(scope, receive, engine.max_body)
+        cross = engine.cross_site_check(scope.get("method", "GET"), headers, path, ip, ref)
+        if cross is not None:
+            engine.report(cross, path, ip, ref)
+            engine.record_attack(ip, path, ref)
+            await _send(send, *engine.blocked_response(cross, ref))
+            return
+
+        receive, body, form_pairs, uploads = await _buffer_body(scope, receive, engine.max_body, engine.max_upload)
+        form_pairs = form_pairs + [(f"{u.field}.filename", u.filename) for u in uploads]
         login_attempt = is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
         locked = engine.login_locked_seconds(ip, path, login_attempt, account)
@@ -91,7 +105,7 @@ class WiqaMiddleware:
             await _send(send, *engine.login_locked_response(locked, ref))
             return
 
-        findings = engine.scan_request(query_pairs, body, form_pairs)
+        findings = engine.scan_request(query_pairs, body, form_pairs) + engine.scan_uploads(uploads)
         for finding in findings:
             engine.report(finding, path, ip, ref)
         if findings and engine.mode == "block":
@@ -226,16 +240,20 @@ def _content_type(scope: Scope) -> bytes:
     return b""
 
 
-async def _buffer_body(scope: Scope, receive: Receive, max_body: int) -> tuple[Receive, Any, list[tuple[str, str]]]:
-    """Read a JSON or form body once, then hand the app a receive() that replays it.
+async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
+                       ) -> tuple[Receive, Any, list[tuple[str, str]], list[Upload]]:
+    """Read a JSON, form or multipart body once, then hand the app a receive() that replays it.
 
-    Returns (receive, parsed_json_or_None, form_pairs). Other content types are not read at all.
+    Returns (receive, parsed_json_or_None, form_pairs, uploads). Other content types are not read at all.
+    A multipart body larger than max_upload is passed on without being judged.
     """
     content_type = _content_type(scope)
     is_json = b"json" in content_type
     is_form = b"application/x-www-form-urlencoded" in content_type
-    if not (is_json or is_form):
-        return receive, None, []
+    is_multipart = b"multipart/form-data" in content_type
+    if not (is_json or is_form or is_multipart):
+        return receive, None, [], []
+    limit = max_upload if is_multipart else max_body
 
     messages: list[Message] = []
     size = 0
@@ -247,16 +265,21 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int) -> tuple[R
             break
         size += len(message.get("body", b""))
         more = message.get("more_body", False)
+        if is_multipart and size > limit:
+            break  # too big to judge: stop reading, the app gets the rest straight from the client
 
     parsed: Any = None
     form_pairs: list[tuple[str, str]] = []
-    if size <= max_body:
+    uploads: list[Upload] = []
+    if size <= limit and not more:
         raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
         if is_json:
             try:
                 parsed = json.loads(raw) if raw else None
             except (ValueError, UnicodeDecodeError):
                 parsed = None  # invalid JSON is the app's problem to reject, not ours
+        elif is_multipart:
+            form_pairs, uploads = parse_multipart(raw, content_type.decode("latin-1"))
         else:
             form_pairs = parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
 
@@ -267,7 +290,7 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int) -> tuple[R
             return pending.pop(0)
         return await receive()
 
-    return replay, parsed, form_pairs
+    return replay, parsed, form_pairs, uploads
 
 
 async def _send(send: Send, status: int, headers: list[tuple[str, str]], body: bytes) -> None:

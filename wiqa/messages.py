@@ -124,6 +124,22 @@ _TEXT = {
         "fix_ar": "اسمح بس بالـ hosts اللي محتاجها (allowlist)، وارفض أي عنوان داخلي بعد ما الـ DNS يتحل، "
                   "واقفل الـ redirects في الطلب (follow_redirects=False) أو افحص كل redirect.",
     },
+    "malicious-upload": {
+        "ar": "ملف اترفع في {location} مش زي ما بيقول عن نفسه ({detail}): جواه صفحة أو سكريبت أو كود سيرفر. "
+              "لو اتفتح من موقعك ممكن يسرق حساب اللي فتحه، أو يشتغل على السيرفر.",
+        "en": "A file uploaded in {location} is not what it claims to be ({detail}): it holds a page, a script or "
+              "server code. Opened from your site it can take over the viewer's account or run on the server.",
+        "fix_ar": "اسمح بأنواع محددة بس وافحص محتوى الملف مش اسمه، وسمّي الملف باسم عشوائي من عندك، "
+                  "واعرض الملفات المرفوعة من دومين تاني أو بـ Content-Disposition: attachment.",
+    },
+    "cross-site-request": {
+        "ar": "موقع تاني خلّى متصفح مستخدم مسجل دخول يبعت طلب بيغيّر حاجة هنا ({detail}). "
+              "لو مقصود، ده هجوم CSRF: المستخدم بيعمل حاجة من غير ما يعرف.",
+        "en": "Another site made a signed-in user's browser send a request that changes something here ({detail}). "
+              "If not intended, this is CSRF: the user acts without knowing.",
+        "fix_ar": "لو ده تكامل حقيقي (بوابة دفع مثلًا) ضيف الموقع في trusted_origins. "
+                  "وإلا خلّي الكوكيز SameSite=Lax، واستخدم CSRF token أو توكن في الـ Authorization header.",
+    },
 }
 
 

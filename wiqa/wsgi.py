@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl
 from . import context
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, Engine
 from .detect import Finding
+from .upload_guard import DEFAULT_MAX_UPLOAD, Upload, parse_multipart
 from .response_guard import is_https, is_login_attempt, login_account
 
 __all__ = ["WiqaWSGIMiddleware"]
@@ -54,11 +55,16 @@ class WiqaWSGIMiddleware:
         login_minutes: float = DEFAULT_LOGIN_MINUTES,
         hide_errors: bool = True,
         trusted_proxies: int = 1,
+        max_upload: int = DEFAULT_MAX_UPLOAD,
+        cross_site: str = "log",
+        trusted_origins: Iterable[str] | None = None,
+        events_file: str | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
-                             login_limit, login_minutes, hide_errors, trusted_proxies)
+                             login_limit, login_minutes, hide_errors, trusted_proxies,
+                             max_upload, cross_site, trusted_origins, events_file)
 
     @property
     def mode(self) -> str:
@@ -78,14 +84,21 @@ class WiqaWSGIMiddleware:
             return _respond(start_response, *engine.banned_response(seconds_left, ref))
 
         query_pairs = parse_qsl(_text(environ.get("QUERY_STRING", "")), keep_blank_values=True)
-        body, form_pairs = _buffer_body(environ, engine.max_body)
+        cross = engine.cross_site_check(environ.get("REQUEST_METHOD", "GET"), headers, path, ip, ref)
+        if cross is not None:
+            engine.report(cross, path, ip, ref)
+            engine.record_attack(ip, path, ref)
+            return _respond(start_response, *engine.blocked_response(cross, ref))
+
+        body, form_pairs, uploads = _buffer_body(environ, engine.max_body, engine.max_upload)
+        form_pairs = form_pairs + [(f"{u.field}.filename", u.filename) for u in uploads]
         login_attempt = is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
         locked = engine.login_locked_seconds(ip, path, login_attempt, account)
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
-        findings = engine.scan_request(query_pairs, body, form_pairs)
+        findings = engine.scan_request(query_pairs, body, form_pairs) + engine.scan_uploads(uploads)
         for finding in findings:
             engine.report(finding, path, ip, ref)
         if findings and engine.mode == "block":
@@ -205,29 +218,34 @@ def _text(value: str) -> str:
         return value
 
 
-def _buffer_body(environ: Environ, max_body: int) -> tuple[Any, list[tuple[str, str]]]:
-    """Read a JSON or form body once and put it back as a fresh stream for the app."""
+def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
+                 ) -> tuple[Any, list[tuple[str, str]], list[Upload]]:
+    """Read a JSON, form or multipart body once and put it back as a fresh stream for the app."""
     content_type = environ.get("CONTENT_TYPE", "").lower()
     is_json = "json" in content_type
     is_form = "application/x-www-form-urlencoded" in content_type
-    if not (is_json or is_form):
-        return None, []
+    is_multipart = "multipart/form-data" in content_type
+    if not (is_json or is_form or is_multipart):
+        return None, [], []
     try:
         length = int(environ.get("CONTENT_LENGTH") or 0)
     except ValueError:
-        return None, []
-    if length <= 0 or length > max_body:
-        return None, []
+        return None, [], []
+    if length <= 0 or length > (max_upload if is_multipart else max_body):
+        return None, [], []
 
     raw = environ["wsgi.input"].read(length)
     environ["wsgi.input"] = io.BytesIO(raw)
     environ["CONTENT_LENGTH"] = str(len(raw))
     if is_json:
         try:
-            return json.loads(raw), []
+            return json.loads(raw), [], []
         except (ValueError, UnicodeDecodeError):
-            return None, []  # invalid JSON is the app's problem to reject, not ours
-    return None, parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+            return None, [], []  # invalid JSON is the app's problem to reject, not ours
+    if is_multipart:
+        fields, uploads = parse_multipart(raw, environ.get("CONTENT_TYPE", ""))
+        return None, fields, uploads
+    return None, parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True), []
 
 
 def _respond(start_response: StartResponse, status: int, headers: list[tuple[str, str]],

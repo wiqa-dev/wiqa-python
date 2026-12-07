@@ -21,7 +21,7 @@ from pathlib import Path
 import shlex
 import socket
 
-from wiqa import command_guard, context, mongo_guard, path_guard, sql_guard, ssrf_guard
+from wiqa import command_guard, context, mongo_guard, path_guard, sql_guard, ssrf_guard, upload_guard
 from wiqa.detect import scan_form, scan_json, scan_query
 
 HERE = Path(__file__).parent
@@ -65,6 +65,12 @@ def findings_for(text: str) -> list[tuple[str, str]]:
     out += [(f.kind, "path") for f in path_guard.check(f"uploads/{safe_name}.txt", inputs)]
     public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
     out += [(f.kind, "ssrf") for f in ssrf_guard.check(text, public, inputs)]
+
+    # 0.9: the text uploaded as a note, as a caption file, and as an SVG drawing's title
+    for name, content in ((f"{safe_name}.txt", text.encode()), ("caption.jpg", text.encode()),
+                          ("logo.svg", f"<svg><title>{text}</title></svg>".encode())):
+        finding = upload_guard.check_upload(upload_guard.Upload("file", name, "", content))
+        out += [(finding.kind, "upload")] if finding else []
     return out
 
 
