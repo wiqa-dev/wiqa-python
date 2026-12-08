@@ -116,6 +116,17 @@ Off by default (`ban_after=None`). A banned client gets `403` with `error: "bann
 
 Behind a proxy every request seems to come from the proxy, so **set `client_ip_header`** or one attacker could get everyone banned. Wiqa logs a warning if bans are on and it sees a proxy without that setting, and it never bans loopback addresses. Set it only when a proxy you control rewrites that header, or users could fake it. Bans live in memory per process: with several workers each keeps its own count, and a restart clears them.
 
+#### Behind nginx or Cloudflare: which header
+
+Wiqa needs the visitor's real address for bans, login limits and the report. Pick the header from what sits in front of your app:
+
+| In front of the app | `client_ip_header` | Also do |
+|---|---|---|
+| Nothing (the app faces the internet) | leave it unset | |
+| nginx with `proxy_set_header X-Real-IP $remote_addr;` | `"x-real-ip"` | |
+| nginx with only `X-Forwarded-For` | `"x-forwarded-for"` | `trusted_proxies=1` (one proxy of yours) |
+| Cloudflare (orange cloud), then nginx | `"cf-connecting-ip"` | let the server answer only Cloudflare's addresses ([list](https://www.cloudflare.com/ips/)), or anyone can skip Cloudflare, send a fake `CF-Connecting-IP`, dodge bans and get someone else banned |
+
 ### Stop users opening each other's records (IDOR, opt-in)
 
 Tell Wiqa who the user is, and which records have an owner:
@@ -183,7 +194,7 @@ app.add_middleware(WiqaMiddleware, mode="block", events_file="/var/log/wiqa/even
 python -m wiqa.report /var/log/wiqa/events.jsonl --month 2026-12 --site "متجر الريحان" -o report.html
 ```
 
-One self-contained page for the site owner: attempts, how many were stopped, kinds, most attacked pages, days, bans, and code weaknesses to fix. The events file holds times, kinds, paths and addresses only, never what the attacker typed.
+One self-contained page for the site owner: attempts, how many were stopped, kinds, most attacked pages, days, bans, and code weaknesses to fix. The events file holds times, kinds, paths and addresses only, never what the attacker typed. Its folder must exist and be writable by the app's user. The same tool reads the file wiqa-node writes, so a Node site gets the same report.
 
 ## Try it yourself (the demo)
 
