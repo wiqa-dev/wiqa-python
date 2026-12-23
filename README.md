@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/wiqa-dev/wiqa-python/actions/workflows/tests.yml/badge.svg)](https://github.com/wiqa-dev/wiqa-python/actions/workflows/tests.yml)
 [![PyPI](https://img.shields.io/pypi/v/wiqa.svg)](https://pypi.org/project/wiqa/)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE)
 
 **Know who tried, from where, and how to close it.**
 
@@ -297,4 +297,21 @@ SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg و
 
 ---
 
-License: [Apache-2.0](LICENSE)
+## License
+
+[FSL-1.1-ALv2](LICENSE) (Functional Source License). In short, and the license text is what counts:
+
+- **You can** use Wiqa for free in your own apps, commercial ones included, and set it up in your clients' apps.
+- **You can** read, change and share the code.
+- **You cannot** offer it, or a modified copy, as a commercial product or service that competes with Wiqa.
+- Each version also becomes available under Apache-2.0 two years after its release.
+
+Versions up to 0.10.0 were released under Apache-2.0 and stay under it.
+
+<div dir="rtl">
+
+### الرخصة بالعربي
+
+مجانية على مواقعك ومواقع عملائك، حتى لو بتكسب منها. الممنوع إن حد ياخد وِقاء أو نسخة معدلة منها ويبيعها كمنتج منافس. وكل نسخة بتبقى متاحة كمان برخصة Apache-2.0 بعد سنتين من نزولها.
+
+</div>

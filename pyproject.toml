@@ -8,7 +8,7 @@ version = "0.10.0"
 description = "In-app security for FastAPI, Flask and Django: stops SQL and NoSQL injection, shell commands, path traversal, SSRF, open redirects, mass assignment and second-order injection where they hit, and explains each in Arabic and English"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "Apache-2.0"
+license = "FSL-1.1-ALv2"
 license-files = ["LICENSE"]
 authors = [{ name = "Wiqa", email = "wiqa@shift-agency.net" }]
 keywords = ["security", "fastapi", "starlette", "flask", "django", "mongodb", "nosql-injection", "sql-injection", "xss", "redos", "ssrf", "path-traversal", "command-injection", "idor", "brute-force", "open-redirect", "mass-assignment", "jwt", "deserialization", "sqlalchemy", "pymongo", "middleware", "arabic"]
