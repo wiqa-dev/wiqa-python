@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from . import context, sql_guard, stored
+from . import context, idor, sql_guard, sql_owner, stored
 
 _installed = False
 
@@ -24,6 +24,9 @@ def _wiqa_execute_wrapper(execute: Callable[..., Any], sql: Any, params: Any, ma
         for finding in sql_guard.check(sql, inputs, vendor):
             inputs.handle(finding)
         sql_guard.check_write(sql, list(params) if many and params is not None else params, inputs)
+        if idor.table_rules and ctx.get("connection") is not None:
+            for one in params or () if many else (params,):
+                sql_owner.ask(sql_owner.question(sql, one, vendor, "%s"), ctx["connection"].cursor)
     return execute(sql, params, many, ctx)
 
 

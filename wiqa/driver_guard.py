@@ -2,24 +2,38 @@
 
 Same structural test as sql_guard (user text that breaks out of its place in the SQL), hooked on:
   * psycopg 3: Cursor / AsyncCursor / ServerCursor .execute and .executemany
-  * psycopg2: connections made with psycopg2.connect() get a checking cursor (unless the app passes
-    its own cursor_factory)
+  * psycopg2: connections made with psycopg2.connect() get checking cursors, also when the app names its
+    own cursor or connection class (RealDictCursor...)
   * asyncpg: Connection .execute / .executemany / .fetch / .fetchrow / .fetchval / .prepare / .cursor
     (pools hand these calls to a connection, so pools are covered)
-  * PyMySQL: Cursor.execute / executemany (the SQL text before PyMySQL fills in the parameters)
-Queries with placeholders ($1, %s) and parameters never fire, whatever the user typed.
+  * PyMySQL, mysqlclient (MySQLdb), mysql-connector-python (pure, C and asyncio) and aiomysql:
+    Cursor.execute / executemany (the SQL text before the driver fills in the parameters)
+  * sqlite3: connections made with sqlite3.connect() get checking cursors (execute, executemany,
+    executescript, on the connection too); aiosqlite runs its calls in a thread, which is given the
+    request's context
+Modules that took connect() by name before wiqa was set up (from sqlite3 import connect) get the hooked one.
+Queries with placeholders ($1, %s, ?) and parameters never fire, whatever the user typed.
 """
 from __future__ import annotations
 
+import contextvars
 import functools
+import importlib
 import inspect
+import sqlite3
+import sys
 from typing import Any, Callable
 
-from . import context, sql_guard, stored
+from . import context, idor, sql_guard, sql_owner, stored
 
 FETCH = ("fetchone", "fetchmany", "fetchall")
+RUN = ("execute", "executemany")
+# module -> the driver's own cursor classes are found by looking for these methods
+MYSQL_MODULES = ("MySQLdb.cursors", "mysql.connector.cursor", "mysql.connector.cursor_cext",
+                 "mysql.connector.aio.cursor", "mysql.connector.aio.cursor_cext", "aiomysql.cursors")
 
 
+@context.harmless()
 def _check(query: Any, dialect: str, cursor: Any = None, params: Any = None) -> None:
     inputs = context.current()
     if inputs is None:
@@ -38,6 +52,49 @@ def _check(query: Any, dialect: str, cursor: Any = None, params: Any = None) -> 
     sql_guard.check_write(query, params, inputs)
 
 
+def _text(query: Any, cursor: Any) -> Any:
+    if hasattr(query, "as_string"):
+        try:
+            return query.as_string(cursor)
+        except Exception:
+            return None
+    return bytes(query).decode("utf-8", errors="replace") if isinstance(query, (bytes, bytearray)) else query
+
+
+@context.harmless(list)
+def _questions(query: Any, params: Any, dialect: str, style: str, cursor: Any, many: bool = False) -> list[Any]:
+    """The ownership questions to ask before this call (sql_owner.py)."""
+    if not idor.table_rules or context.current() is None:
+        return []
+    text = _text(query, cursor)
+    found = [sql_owner.question(text, one, dialect, style) for one in (params or () if many else (params,))]
+    return [asked for asked in found if asked is not None]
+
+
+def _new_cursor(cursor: Any) -> Callable[[], Any]:
+    """Another cursor on the connection this one belongs to."""
+    connection = getattr(cursor, "connection", None) or getattr(cursor, "_connection", None)
+    return connection.cursor
+
+
+class _AsyncpgCursor:
+    """asyncpg has no cursors of this kind: its connection's own fetch, in the shape sql_owner reads."""
+
+    description = None
+
+    def __init__(self, connection: Any) -> None:
+        self._connection, self._rows = connection, []
+
+    async def execute(self, text: str, params: tuple) -> None:
+        self._rows = await self._connection.fetch(text, *params)
+
+    def fetchall(self) -> list[Any]:
+        return self._rows
+
+    def close(self) -> None:
+        pass
+
+
 def _query(args: tuple, kwargs: dict) -> Any:
     return args[0] if args else kwargs.get("query", kwargs.get("command", kwargs.get("operation")))
 
@@ -54,13 +111,33 @@ def _params(args: tuple, kwargs: dict) -> Any:
     return None
 
 
+def _rows_kept(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    """executemany's rows as a list: a generator can be read once only, and we look before the driver does."""
+    if context.current() is None:
+        return args, kwargs
+    if len(args) > 1:
+        return (args[0], _listed(args[1]), *args[2:]), kwargs
+    return args, {k: v if k in ("query", "command", "operation", "timeout") else _listed(v) for k, v in kwargs.items()}
+
+
+def _listed(rows: Any) -> Any:
+    return list(rows) if hasattr(rows, "__next__") else rows
+
+
 def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
     if getattr(original, "_wiqa", False):
         return original
     if inspect.iscoroutinefunction(original):
         @functools.wraps(original)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            many = original.__name__ == "executemany"
+            if many:
+                args, kwargs = _rows_kept(args, kwargs)
             _check(_query(args, kwargs), dialect, self, _params(args, kwargs))
+            asyncpg = original.__module__.startswith("asyncpg")
+            params = list(args[1:]) if asyncpg and not many else _params(args, kwargs)
+            for asked in _questions(_query(args, kwargs), params, dialect, "$" if asyncpg else "%s", self, many):
+                await sql_owner.ask_async(asked, (lambda: _AsyncpgCursor(self)) if asyncpg else _new_cursor(self))
             result = await original(self, *args, **kwargs)
             if original.__name__.startswith("fetch"):  # asyncpg fetch/fetchrow/fetchval return rows
                 stored.absorb(context.current(), result)
@@ -70,7 +147,13 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
 
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        _check(_query(args, kwargs), dialect, self, _params(args, kwargs))
+        many = original.__name__ == "executemany"
+        if many:
+            args, kwargs = _rows_kept(args, kwargs)
+        params = _params(args, kwargs)
+        _check(_query(args, kwargs), dialect, self, params)
+        for asked in _questions(_query(args, kwargs), params, dialect, "%s", self, many):
+            sql_owner.ask(asked, _new_cursor(self))
         return original(self, *args, **kwargs)
     wrapper._wiqa = True  # type: ignore[attr-defined]
     return wrapper
@@ -111,41 +194,68 @@ def _install_psycopg2() -> list[str]:
     if getattr(psycopg2.connect, "_wiqa", False):
         return []
 
-    class WiqaCursor(psycopg2.extensions.cursor):  # type: ignore[misc, name-defined]
-        def execute(self, query: Any, vars: Any = None) -> Any:  # noqa: A002 (psycopg2's name)
-            _check(query, "postgresql", self, vars)
-            return super().execute(query, vars)
+    original = psycopg2.connect
+    base = psycopg2.extensions.connection
 
-        def executemany(self, query: Any, vars_list: Any) -> Any:
-            _check(query, "postgresql", self, list(vars_list) if vars_list is not None else None)
-            return super().executemany(query, vars_list)
-
-        def fetchone(self) -> Any:
-            row = super().fetchone()
-            stored.absorb(context.current(), row)
-            return row
-
-        def fetchmany(self, size: Any = None) -> Any:
-            rows = super().fetchmany(size) if size is not None else super().fetchmany()
-            stored.absorb(context.current(), rows)
-            return rows
-
-        def fetchall(self) -> Any:
-            rows = super().fetchall()
-            stored.absorb(context.current(), rows)
-            return rows
-
-    original_connect = psycopg2.connect
-
-    @functools.wraps(original_connect)
+    @functools.wraps(original)
     def connect(*args: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault("cursor_factory", WiqaCursor)
-        return original_connect(*args, **kwargs)
+        if len(args) > 1:  # connect(dsn, connection_factory, cursor_factory)
+            args = (args[0], _checked_class(args[1] or base, base, _Psycopg2Connection), *args[2:])
+        else:
+            kwargs["connection_factory"] = _checked_class(kwargs.get("connection_factory") or base, base, _Psycopg2Connection)
+        return original(*args, **kwargs)
 
-    connect._wiqa = True  # type: ignore[attr-defined]
-    connect.cursor_class = WiqaCursor  # type: ignore[attr-defined]
-    psycopg2.connect = connect
+    _replace(psycopg2, "connect", original, connect)
     return ["psycopg2.connect"]
+
+
+class _Psycopg2Connection:
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        import psycopg2.extensions
+
+        # cursor(name, cursor_factory): asked for here, set on the connection, or psycopg2's own
+        base = psycopg2.extensions.cursor
+        asked = args[1] if len(args) > 1 else kwargs.pop("cursor_factory", None)
+        factory = asked or self.cursor_factory or base  # type: ignore[attr-defined]
+        return super().cursor(*args[:1], *args[2:], cursor_factory=_checked_class(factory, base, _Psycopg2Cursor), **kwargs)  # type: ignore[misc]
+
+
+class _Psycopg2Cursor:
+    def execute(self, query: Any, vars: Any = None) -> Any:  # noqa: A002 (psycopg2's name)
+        _check(query, "postgresql", self, vars)
+        for asked in _questions(query, vars, "postgresql", "%s", self):
+            sql_owner.ask(asked, _new_cursor(self))
+        return super().execute(query, vars)  # type: ignore[misc]
+
+    def executemany(self, query: Any, vars_list: Any) -> Any:
+        vars_list = list(vars_list) if vars_list is not None else None
+        _check(query, "postgresql", self, vars_list)
+        for asked in _questions(query, vars_list, "postgresql", "%s", self, many=True):
+            sql_owner.ask(asked, _new_cursor(self))
+        return super().executemany(query, vars_list)  # type: ignore[misc]
+
+    def fetchone(self) -> Any:
+        return _kept(super().fetchone())  # type: ignore[misc]
+
+    def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
+        return _kept(super().fetchmany(*args, **kwargs))  # type: ignore[misc]
+
+    def fetchall(self) -> Any:
+        return _kept(super().fetchall())  # type: ignore[misc]
+
+    def __next__(self) -> Any:
+        return _kept(super().__next__())  # type: ignore[misc]
+
+
+def _replace(owner: Any, name: str, original: Any, hooked: Any) -> None:
+    """Put the hooked function in place, also where a module took the original by name before."""
+    hooked._wiqa = True
+    setattr(owner, name, hooked)
+    for module in list(sys.modules.values()):
+        held = getattr(module, "__dict__", None)
+        if isinstance(held, dict) and module is not sys.modules[__name__]:
+            for key in [k for k, v in list(held.items()) if v is original]:
+                held[key] = hooked
 
 
 def _install_asyncpg() -> list[str]:
@@ -166,5 +276,139 @@ def _install_pymysql() -> list[str]:
     return ["pymysql.Cursor"] if _patch(Cursor, ("execute", "executemany"), "mysql") else []
 
 
+def _install_mysql() -> list[str]:
+    """mysqlclient, mysql-connector-python and aiomysql: each cursor class that runs or fetches itself."""
+    done = []
+    for name in MYSQL_MODULES:
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        for cls in list(vars(module).values()):
+            if not isinstance(cls, type) or cls.__module__ != name:
+                continue
+            if _patch(cls, RUN, "mysql"):
+                done.append(f"{name}.{cls.__name__}")
+            stored.watch_methods(cls, FETCH)
+    return done
+
+
+# ---------- sqlite3 ----------
+# sqlite3's classes are written in C and cannot be patched, so connect() hands out subclasses.
+
+class _CheckedCursor:
+    # keywords are passed on as they came: an app's own cursor class may take some
+    def execute(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        params = args[0] if args else next(iter(kwargs.values()), None)
+        _check(sql, "sqlite", None, params)
+        for asked in _questions(sql, params, "sqlite", "?", self):
+            sql_owner.ask(asked, lambda: sqlite3.Connection.cursor(self.connection))  # type: ignore[attr-defined]
+        return super().execute(sql, *args, **kwargs)  # type: ignore[misc]
+
+    def executemany(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        if args and not isinstance(args[0], (list, tuple)) and context.current() is not None:
+            args = (list(args[0]), *args[1:])  # a generator can be read once only
+        params = args[0] if args else next(iter(kwargs.values()), None)
+        _check(sql, "sqlite", None, params)
+        for asked in _questions(sql, params, "sqlite", "?", self, many=True):
+            sql_owner.ask(asked, lambda: sqlite3.Connection.cursor(self.connection))  # type: ignore[attr-defined]
+        return super().executemany(sql, *args, **kwargs)  # type: ignore[misc]
+
+    def executescript(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        _check(sql, "sqlite")
+        return super().executescript(sql, *args, **kwargs)  # type: ignore[misc]
+
+    def fetchone(self) -> Any:
+        return _kept(super().fetchone())  # type: ignore[misc]
+
+    def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
+        return _kept(super().fetchmany(*args, **kwargs))  # type: ignore[misc]
+
+    def fetchall(self) -> Any:
+        return _kept(super().fetchall())  # type: ignore[misc]
+
+    def __next__(self) -> Any:
+        return _kept(super().__next__())  # type: ignore[misc]
+
+
+class _CheckedConnection:
+    def cursor(self, factory: Any = sqlite3.Cursor) -> Any:
+        return super().cursor(_checked_class(factory, sqlite3.Cursor, _CheckedCursor))  # type: ignore[misc]
+
+    def execute(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._shortcut("execute", sql, *args, **kwargs)
+
+    def executemany(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._shortcut("executemany", sql, *args, **kwargs)
+
+    def executescript(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._shortcut("executescript", sql, *args, **kwargs)
+
+    def _shortcut(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """What the C method does: a new cursor, and the call on it. The app's own override still runs."""
+        own = getattr(super(), method)
+        if inspect.isbuiltin(own):
+            return getattr(sqlite3.Connection.cursor(self, _CheckedPlainCursor), method)(*args, **kwargs)  # type: ignore[arg-type]
+        _check(args[0], "sqlite")
+        return own(*args, **kwargs)
+
+
+def _kept(result: Any) -> Any:
+    stored.absorb(context.current(), result)
+    return result
+
+
+@functools.lru_cache(maxsize=64)
+def _checked_class(factory: Any, base: type, checks: type) -> Any:
+    """The app's own class (or sqlite3's) with the checks in front. A factory function is left as it is."""
+    if not isinstance(factory, type) or not issubclass(factory, base) or issubclass(factory, checks):
+        return factory
+    return type(factory.__name__, (checks, factory), {"__module__": factory.__module__, "__doc__": factory.__doc__})
+
+
+_CheckedPlainCursor = _checked_class(sqlite3.Cursor, sqlite3.Cursor, _CheckedCursor)
+FACTORY_POSITION = 5  # connect(database, timeout, detect_types, isolation_level, check_same_thread, factory)
+
+
+def _install_sqlite3() -> list[str]:
+    original = sqlite3.connect
+    if getattr(original, "_wiqa", False):
+        return []
+
+    @functools.wraps(original)
+    def connect(*args: Any, **kwargs: Any) -> Any:
+        if len(args) > FACTORY_POSITION:
+            factory = _checked_class(args[FACTORY_POSITION], sqlite3.Connection, _CheckedConnection)
+            args = (*args[:FACTORY_POSITION], factory, *args[FACTORY_POSITION + 1:])
+        else:
+            kwargs["factory"] = _checked_class(kwargs.get("factory", sqlite3.Connection), sqlite3.Connection,
+                                               _CheckedConnection)
+        return original(*args, **kwargs)
+
+    _replace(sqlite3, "connect", original, connect)
+    return ["sqlite3.connect"]
+
+
+def _install_aiosqlite() -> list[str]:
+    try:
+        from aiosqlite.core import Connection
+    except ImportError:
+        return []
+    original = Connection._execute
+    if getattr(original, "_wiqa", False):
+        return []
+
+    @functools.wraps(original)
+    async def _execute(self: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if context.current() is None:
+            return await original(self, fn, *args, **kwargs)
+        return await original(self, contextvars.copy_context().run, fn, *args, **kwargs)
+
+    _execute._wiqa = True  # type: ignore[attr-defined]
+    Connection._execute = _execute  # type: ignore[method-assign]
+    return ["aiosqlite.Connection"]
+
+
 def install() -> list[str]:
-    return _install_psycopg() + _install_psycopg2() + _install_asyncpg() + _install_pymysql()
+    return (_install_psycopg() + _install_psycopg2() + _install_asyncpg() + _install_pymysql() + _install_mysql()
+            + _install_sqlite3() + _install_aiosqlite())

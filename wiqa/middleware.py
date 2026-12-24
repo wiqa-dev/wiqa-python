@@ -18,15 +18,17 @@ Raw user values are never logged: only the kind, location, operator/class, clien
 from __future__ import annotations
 
 import json
+import re
 import logging
-from typing import Any, Awaitable, Callable, Iterable
+from collections import deque
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
 from . import context
-from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, Engine, install_guards
-from .detect import Finding
-from .upload_guard import DEFAULT_MAX_UPLOAD, Upload, parse_multipart
-from .response_guard import MAX_INSPECTED_ERROR_BODY, is_https, is_login_attempt, login_account
+from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, RequestState, Engine, install_guards
+from .detect import Finding, REQUEST_MARKERS
+from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_account
 
 Scope = dict[str, Any]
 Message = dict[str, Any]
@@ -59,15 +61,18 @@ class WiqaMiddleware:
         cross_site: str = "log",
         trusted_origins: Iterable[str] | None = None,
         events_file: str | None = None,
+        bans_file: str | None = None,
         redirect_hosts: Iterable[str] | None = None,
         mass_assignment: str = "log",
+        internal_hosts: Iterable[str] | None = None,
+        html_fields: Mapping[str, Iterable[str]] | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
-                             max_upload, cross_site, trusted_origins, events_file,
-                             redirect_hosts, mass_assignment)
+                             max_upload, cross_site, trusted_origins, events_file, bans_file,
+                             redirect_hosts, mass_assignment, internal_hosts, html_fields)
 
     @property
     def mode(self) -> str:
@@ -84,32 +89,33 @@ class WiqaMiddleware:
         peer = (scope.get("client") or (None,))[0]
         engine.check_proxy_setup(headers, peer)
         ip = engine.client_ip(headers, peer)
-        ref = engine.new_reference()
+        ref = RequestState(engine, path, ip)
 
         seconds_left = engine.ban_seconds_left(ip)
         if seconds_left:
             await _send(send, *engine.banned_response(seconds_left, ref))
             return
 
-        query_pairs = _query_pairs(scope)
-        cross = engine.cross_site_check(scope.get("method", "GET"), headers, path, ip, ref)
+        raw_query = scope.get("query_string", b"").decode("utf-8", errors="replace")
+        query_pairs = QueryPairs(raw_query)
+        safe_query = query_pairs.safe
+        cross = engine.cross_site_check(scope.get("method", "GET"), headers, path, ip, ref) if scope.get("method", "GET").upper() in ("POST", "PUT", "PATCH", "DELETE") else None
         if cross is not None:
             engine.report(cross, path, ip, ref)
             engine.record_attack(ip, path, ref)
             await _send(send, *engine.blocked_response(cross, ref))
             return
 
-        receive, body, form_pairs, uploads, too_large = await _buffer_body(scope, receive, engine.max_body,
-                                                                            engine.max_upload)
-        form_pairs = form_pairs + [(f"{u.field}.filename", u.filename) for u in uploads]
-        login_attempt = is_login_attempt(body, form_pairs)
+        receive, body, form_pairs, form, too_large = await _buffer_body(scope, receive, engine.max_body,
+                                                                        engine.max_upload, ref)
+        login_attempt = engine.logins.enabled and is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
         locked = engine.login_locked_seconds(ip, path, login_attempt, account)
         if locked:
             await _send(send, *engine.login_locked_response(locked, ref))
             return
 
-        findings = engine.scan_request(query_pairs, body, form_pairs) + engine.scan_uploads(uploads)
+        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         for finding in findings:
@@ -119,23 +125,20 @@ class WiqaMiddleware:
             await _send(send, *engine.blocked_response(findings[0], ref))
             return
 
-        attacked = bool(findings)
+        ref.attacked = bool(findings)
         inputs: context.RequestInputs | None = None
         token = None
         if engine.guard_queries:
-            inputs = context.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
+            inputs = engine.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
 
-            def report(finding: Finding) -> None:
-                nonlocal attacked
-                attacked = True
-                engine.report(finding, path, ip, ref)
-
-            oversized = engine.prepare(inputs, report, path, ip, ref)
+            oversized = engine.prepare(inputs, ref.report, path, ip, ref)
             if oversized is not None and engine.mode == "block":
                 engine.record_attack(ip, path, ref)
                 await _send(send, *engine.blocked_response(oversized, ref))
                 return
             token = context.activate(inputs)
+            if form is not None:
+                form.inputs = inputs
 
         response = _Response(send, engine, scope, headers, path, ip, ref, inputs)
         try:
@@ -159,13 +162,16 @@ class WiqaMiddleware:
         finally:
             if token is not None:
                 context.deactivate(token)
-            if attacked:
+            if ref.attacked:
                 engine.record_attack(ip, path, ref)
             if login_attempt and response.status:
                 engine.record_login(ip, path, response.status, ref, account)
 
 
 class _Response:
+    __slots__ = ("_send", "engine", "scope", "headers", "path", "ip", "ref", "inputs",
+                 "status", "started", "replaced", "_held", "_chunks", "_size")
+
     """Wraps the app's send(): replaces swallowed blocks and leaky 5xx pages, notes status and settings."""
 
     def __init__(self, send: Send, engine: Engine, scope: Scope, headers: dict[str, str], path: str,
@@ -196,16 +202,14 @@ class _Response:
             self.replaced = True
             await _send(self._send, *self.engine.blocked_response(self.inputs.blocked, self.ref))
             return
-        raw = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in message.get("headers", [])]
-        location = next((v for k, v in raw if k.lower() == "location"), None)
+        location, warnings = self.engine.response_facts(message.get("headers", ()), self.scope.get("scheme", "http"), self.headers)
         if location is not None and self.inputs is not None and self.engine.redirect_blocked(location, self.inputs):
             self.replaced = True
             await _send(self._send, *self.engine.blocked_response(self.inputs.blocked, self.ref))
             return
         self.status = int(message.get("status", 0))
         self.started = True
-        self.engine.check_settings(raw, is_https(self.scope.get("scheme", "http"), self.headers),
-                                   self.scope.get("app"), self.path)
+        self.engine.check_settings([], False, self.scope.get("app"), self.path, warnings)
         if self.status >= 500:
             self._held = message
             return
@@ -254,14 +258,15 @@ def _content_type(scope: Scope) -> bytes:
     return b""
 
 
-async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
-                       ) -> tuple[Receive, Any, list[tuple[str, str]], list[Upload], bool]:
+async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD, state=None,
+                       ) -> tuple[Receive, Any, list[tuple[str, str]], FormScan | None, bool]:
     """Read the body once, then hand the app a receive() that replays it.
 
-    Returns (receive, body, form_pairs, uploads, too_large). body is the parsed JSON, or the text of any
+    Returns (receive, body, form_pairs, form, too_large). body is the parsed JSON, or the text of any
     other body (text/plain, XML, a missing content type: apps json.loads those too), or None.
-    A JSON or form body over max_body is not judged and too_large is True. A multipart body over
-    max_upload, or another body over max_body, is passed on without being judged (files, binary data).
+    A JSON or form body over max_body is not judged and too_large is True (see refuses_big); another body over
+    max_body is passed on without being judged. What a multipart body holds beyond max_upload is judged
+    piece by piece as the app receives it.
     """
     content_type = _content_type(scope)
     lowered = content_type.lower()
@@ -269,6 +274,7 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
     is_form = b"application/x-www-form-urlencoded" in lowered
     is_multipart = b"multipart/form-data" in lowered
     limit = max_upload if is_multipart else max_body
+    form = FormScan.start(content_type.decode("latin-1")) if is_multipart else None
 
     messages: list[Message] = []
     size = 0
@@ -278,49 +284,127 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
         messages.append(message)
         if message["type"] != "http.request":
             break
-        size += len(message.get("body", b""))
+        piece = message.get("body", b"")
+        size += len(piece)
         more = message.get("more_body", False)
+        if form is not None:
+            form.feed(piece, last=not more)
+            if form.findings:
+                break  # already refused in block mode; in monitor mode the rest is judged as the app reads it
         if size > limit:
-            break  # too big to judge: stop reading, the app gets the rest straight from the client
+            break  # too big to hold: the app gets the rest straight from the client
 
     parsed: Any = None
-    form_pairs: list[tuple[str, str]] = []
-    uploads: list[Upload] = []
-    too_large = size > limit and (is_json or is_form)
-    if size <= limit and not more:
+    form_pairs: list[tuple[str, str]] = form.fields if form is not None else []
+    too_large = size > limit and not is_multipart and refuses_big(
+        content_type.decode("latin-1"), b"".join(m.get("body", b"")[:HEAD] for m in messages))
+    if size <= limit and not more and not is_multipart:
         raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
-        parsed, form_pairs, uploads = _parse(raw, content_type, is_json, is_form, is_multipart)
+        parsed, form_pairs = _parse(raw, is_json, is_form, state)
 
-    pending = list(messages)
-
-    async def replay() -> Message:
-        if pending:
-            return pending.pop(0)
-        return await receive()
-
-    return replay, parsed, form_pairs, uploads, too_large
+    return _Replay(messages, receive, form), parsed, form_pairs, form, too_large
 
 
-def _parse(raw: bytes, content_type: bytes, is_json: bool, is_form: bool, is_multipart: bool,
-           ) -> tuple[Any, list[tuple[str, str]], list[Upload]]:
-    """(json_or_text, form_pairs, uploads) for one body. Shared with the WSGI middleware."""
+class _Replay:
+    __slots__ = ("pending", "receive", "form")
+
+    def __init__(self, messages, receive, form):
+        self.pending = deque(messages)  # each is let go once the app has read it
+        self.receive, self.form = receive, form
+
+    async def __call__(self):
+        if self.pending:
+            return self.pending.popleft()
+        message = await self.receive()
+        if self.form is not None and message["type"] == "http.request":
+            self.form.feed(message.get("body", b""), last=not message.get("more_body", False))
+        return message
+
+
+HEAD = 65_536  # of a big body, looked at to tell one JSON document from anything else
+_JSON_LINES = re.compile(r"ndjson|json-?lines|json-seq")
+
+
+def refuses_big(content_type: str, head: bytes) -> bool:
+    """A body over max_body: forms, and JSON whatever the header calls it (apps parse it anyway), are not let through
+    unread, because padding must never hide a payload. A big CSV, XML or NDJSON file is an ordinary import."""
+    kind = content_type.lower()
+    if "application/x-www-form-urlencoded" in kind or ("json" in kind and not _JSON_LINES.search(kind)):
+        return True
+    text = head[:HEAD].decode("utf-8", "replace").lstrip("\ufeff").lstrip()
+    if not text:
+        return bool(head)
+    if text[0] not in "{[":
+        return False
+    line, _, rest = text.partition("\n")
+    if not rest.strip():
+        return True
+    try:
+        json.loads(line)
+    except (ValueError, RecursionError):
+        return True
+    return False  # a line that is JSON by itself is one of many
+
+
+# Quotes are consumed whole. No escape can introduce a marker inside a JSON string.
+_SAFE_RUN = re.compile(rb'(?:[^"\\($<&%]+|"[A-Za-z0-9 _.,/+\-]*"){0,1000}')
+
+
+def _is_safe_json(raw: bytes) -> bool:
+    """In runs: the regex engine remembers every repetition, which for one big body is hundreds of megabytes."""
+    position = 0
+    while position < len(raw):
+        end = _SAFE_RUN.match(raw, position).end()
+        if end == position:
+            return False
+        position = end
+    return True
+
+
+_MAX_SMALL_QUERY = 2_048
+
+
+_SMALL_QUERY = re.compile(r"(?:[A-Za-z0-9_]{0,7}(?:=[A-Za-z0-9_]{0,7})?&)*[A-Za-z0-9_]{0,7}(?:=[A-Za-z0-9_]{0,7})?\Z")
+
+
+class QueryPairs:
+    __slots__ = ("raw", "small", "safe", "_pairs")
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.small = len(raw) <= _MAX_SMALL_QUERY and _SMALL_QUERY.fullmatch(raw) is not None
+        self.safe = self.small or REQUEST_MARKERS.search(raw) is None
+        self._pairs = None
+
+    def __iter__(self):
+        if self._pairs is None:
+            self._pairs = parse_pairs(self.raw)
+        return iter(self._pairs)
+
+
+def parse_pairs(raw):
+    if "%" in raw or "+" in raw:
+        return parse_qsl(raw, keep_blank_values=True)
+    return [(key, value) for part in raw.split("&") if part for key, _, value in (part.partition("="),)]
+
+
+def _parse(raw: bytes, is_json: bool, is_form: bool, state=None) -> tuple[Any, list[tuple[str, str]]]:
+    """(json_or_text, form_pairs) for one body that is not multipart. Shared with the WSGI middleware."""
     if not raw:
-        return None, [], []
-    if is_multipart:
-        form_pairs, uploads = parse_multipart(raw, content_type.decode("latin-1"))
-        return None, form_pairs, uploads
+        return None, []
     if is_form:
-        return None, parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True), []
+        return None, parse_pairs(raw.decode("utf-8", errors="replace"))
     if is_json:
+        if state is not None:
+            state.safe_body = _is_safe_json(raw)
         try:
-            return json.loads(raw), [], []
-        except (ValueError, UnicodeDecodeError):
+            return json.loads(raw), []
+        except (ValueError, UnicodeDecodeError, RecursionError):
             pass  # invalid JSON is the app's problem to reject; its text is still tracked below
     try:
-        text = raw.decode("utf-8")
+        return raw.decode("utf-8"), []
     except UnicodeDecodeError:
-        return None, [], []  # binary data: not text the app can put into a query
-    return text, [], []
+        return None, []  # binary data: not text the app can put into a query
 
 
 async def _send(send: Send, status: int, headers: list[tuple[str, str]], body: bytes) -> None:

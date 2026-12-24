@@ -43,7 +43,7 @@ _XSS = re.compile(
 _BRACKET_OPERATOR = re.compile(r"\[\s*(\$[A-Za-z]+)\s*\]")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Finding:
     kind: str       # "nosql-operator" | "regex-dos" | "xss" | query-level kinds (see messages.py)
     location: str   # e.g. "body.password", "query.q"
@@ -68,28 +68,86 @@ def xss_risk(value: str) -> bool:
     return _engine.xss_risk(value)
 
 
-def _value_findings(value: str, location: str) -> list[Finding]:
-    found = []
-    # a sentence that mentions a pattern ("my regex (a+)+ is slow") is prose, not a pattern; a $regex or
-    # re.compile built from user text is still judged where it is used
-    if not any(c.isspace() for c in value) and regex_risk(value):
-        found.append(Finding("regex-dos", location, "nested-quantifier"))
-    if xss_risk(value):
-        found.append(Finding("xss", location, "script-markup"))
+# Rust detect.rs requires '(' for regex and '<', ':', '&' or '%' for XSS.
+# '$' is required for an operator key. Delimiters and escapes are never assumed safe.
+REQUEST_MARKERS = re.compile(r"[($<:&%]")
+_VALUE_MARKERS = re.compile(r"[(<:&%]")
+
+
+_BATCH_VALUES = 256
+_BATCH_CHARS = 262_144
+
+
+def _batch(events) -> list[Finding]:
+    """The engine reads many values in one call. Not all at once: the path of each is kept until then, and a request
+    can make its paths far longer than itself."""
+    found: list[Finding] = []
+    waiting: list = []
+    chars = 0
+    for event in events:
+        waiting.append(event)
+        if isinstance(event, tuple):
+            chars += len(event[0]) + len(event[1])
+        if len(waiting) >= _BATCH_VALUES or chars >= _BATCH_CHARS:
+            found.extend(_judge(waiting))
+            waiting, chars = [], 0
+    if waiting:
+        found.extend(_judge(waiting))
     return found
 
 
-def scan_query(pairs: list[tuple[str, str]]) -> list[Finding]:
-    findings: list[Finding] = []
+def _judge(events) -> list[Finding]:
+    values = [event[0] for event in events if isinstance(event, tuple)]
+    hits = {}
+    if values:
+        from . import _engine
+        for index, kind in _engine.scan_values(values):
+            if kind == "regex" and any(c.isspace() for c in values[index]):
+                continue
+            hits.setdefault(index, []).append(kind)
+    found = []
+    index = 0
+    for event in events:
+        if isinstance(event, Finding):
+            found.append(event)
+            continue
+        for kind in hits.get(index, ()):
+            found.append(Finding("regex-dos" if kind == "regex" else "xss", event[1],
+                                 "nested-quantifier" if kind == "regex" else "script-markup"))
+        index += 1
+    return found
+
+
+def _value_findings(value: str, location: str) -> list[Finding]:
+    return _batch([(value, location)]) if _VALUE_MARKERS.search(value) else []
+
+
+def _pairs(pairs, prefix):
     for key, value in pairs:
         match = _BRACKET_OPERATOR.search(key)
         if match:
-            base = key.split("[", 1)[0]
-            findings.append(Finding("nosql-operator", f"query.{base}", match.group(1)))
+            yield Finding("nosql-operator", prefix + "." + key.split("[", 1)[0], match.group(1))
         elif is_operator_key(key):
-            findings.append(Finding("nosql-operator", f"query.{key}", key))
-        findings.extend(_value_findings(value, f"query.{key}"))
-    return findings
+            yield Finding("nosql-operator", prefix + "." + key, key)
+        if _VALUE_MARKERS.search(value):
+            yield value, prefix + "." + key
+
+
+def scan_query(pairs: list[tuple[str, str]]) -> list[Finding]:
+    return _batch(_pairs(pairs, "query"))
+
+
+def scan_request(query_pairs, body, form_pairs, safe_query=False, safe_body=False):
+    def events():
+        if not safe_query:
+            yield from _pairs(query_pairs, "query")
+        if body is not None and not isinstance(body, str):
+            state = [0, ""]
+            yield from _walk(body, "body", 0, state, safe_body)
+            if state[1]:
+                yield Finding("oversized-input", "body", state[1])
+        yield from _pairs(form_pairs, "body")
+    return _batch(events())
 
 
 def is_operator_key(key: str) -> bool:
@@ -98,7 +156,7 @@ def is_operator_key(key: str) -> bool:
 
 def scan_json(data: Any, prefix: str = "body") -> list[Finding]:
     state = [0, ""]  # values visited, overflow reason
-    findings = list(_walk(data, prefix, 0, state))
+    findings = _batch(_walk(data, prefix, 0, state))
     if state[1]:
         findings.append(Finding("oversized-input", prefix, state[1]))
     return findings
@@ -106,10 +164,10 @@ def scan_json(data: Any, prefix: str = "body") -> list[Finding]:
 
 def scan_form(pairs: list[tuple[str, str]]) -> list[Finding]:
     """application/x-www-form-urlencoded bodies: same checks as the query string, located under body."""
-    return [Finding(f.kind, "body" + f.location[len("query"):], f.detail) for f in scan_query(pairs)]
+    return _batch(_pairs(pairs, "body"))
 
 
-def _walk(node: Any, path: str, depth: int, state: list) -> Iterator[Finding]:
+def _walk(node: Any, path: str, depth: int, state: list, safe: bool = False) -> Iterator[Finding]:
     state[0] += 1
     if depth > MAX_DEPTH:
         state[1] = "too-deep"
@@ -118,6 +176,10 @@ def _walk(node: Any, path: str, depth: int, state: list) -> Iterator[Finding]:
         state[1] = "too-many-values"
         return
     if isinstance(node, dict):
+        if safe:
+            for value in node.values():
+                yield from _walk(value, path, depth + 1, state, True)
+            return
         for key, value in node.items():
             key_str = str(key)
             bracket = _BRACKET_OPERATOR.search(key_str)
@@ -125,9 +187,9 @@ def _walk(node: Any, path: str, depth: int, state: list) -> Iterator[Finding]:
                 yield Finding("nosql-operator", path, key_str)
             elif bracket and key_str.endswith("]"):
                 yield Finding("nosql-operator", f"{path}.{key_str.split('[', 1)[0]}", bracket.group(1))
-            yield from _walk(value, f"{path}.{key_str}", depth + 1, state)
+            yield from _walk(value, f"{path}.{key_str}", depth + 1, state, safe)
     elif isinstance(node, list):
         for index, item in enumerate(node):
-            yield from _walk(item, f"{path}[{index}]", depth + 1, state)
-    elif isinstance(node, str):
-        yield from _value_findings(node, path)
+            yield from _walk(item, f"{path}[{index}]", depth + 1, state, safe)
+    elif isinstance(node, str) and not safe and _VALUE_MARKERS.search(node):
+        yield node, path

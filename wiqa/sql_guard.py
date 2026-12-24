@@ -8,16 +8,19 @@ one number or one word. Everything else is flagged.
 
 Consequences:
   * Apps that use bound parameters (the default in SQLAlchemy) never put user text in the SQL string,
-    so they can never get a finding, whatever the user typed: Arabic, O'Brien, SQL keywords.
+    so the user cannot change it. Text that happens to be in the statement too (a lone quote, "select") is not a
+    finding once the same statement has passed in another request.
   * Apps that build SQL with f-strings get a finding only when the user's text breaks out of the
     place it was put in, which is exactly what an injection is.
 """
 from __future__ import annotations
 
+import functools
 import re
+import threading
 from typing import Any, NamedTuple
 
-from . import _engine, context, mass, stored
+from . import _engine, context, idor, mass, sql_owner, stored
 from .detect import Finding
 
 class Token(NamedTuple):
@@ -49,24 +52,51 @@ def tokenize(sql: str, dialect: str = "") -> list[Token]:
     return [Token(m.lastgroup or "op", m.start(), m.end()) for m in pattern.finditer(sql)]
 
 
+_MAX_KNOWN = 2000
+_MAX_KNOWN_LENGTH = 10_000
+_known: dict[str, None] = {}  # statements that passed: the app writes this very text without the user's help
+_known_lock = threading.Lock()
+
+
+def _remember(key: str, inputs: context.RequestInputs) -> None:
+    if len(key) > _MAX_KNOWN_LENGTH or inputs.overflow or key in _known:
+        return
+    with _known_lock:
+        _known[key] = None
+        if len(_known) > _MAX_KNOWN:
+            del _known[next(iter(_known))]
+
+
+@context.harmless(list)
 def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Finding]:
     """Judged by the Rust engine (the same one wiqa-node uses): user text that changes the statement,
     or text read back from the database earlier in this request that does (second-order injection).
     The whole statement is judged, however long: a cap would let a padded value slip through."""
     result = _engine.check_sql(sql, inputs.strings, dialect)
-    if result:
-        return [Finding(*result)]
-    second = stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect)))
-    return [second] if second else []
+    finding = Finding(*result) if result else None
+    if finding is None and inputs.stored:
+        finding = stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect)))
+    # a user who types ' or "select" shares those with most statements. The same text already passed in a request
+    # without them, so they did not write it.
+    key = f"{dialect} {sql}"
+    if finding is None:
+        _remember(key, inputs)
+        return []
+    return [] if key in _known else [finding]
 
 
 def _as_finding(result: _engine.Result) -> Finding | None:
     return Finding(*result) if result else None
 
 
+@context.harmless()
 def check_write(sql: Any, params: Any, inputs: context.RequestInputs | None) -> None:
     """Mass assignment: a privileged column written with the value the request sent for it."""
-    mass.raise_(inputs, mass.check_sql(inputs, sql, params))
+    if isinstance(sql, str) and mass._WRITE.match(sql):
+        mass.raise_(inputs, mass.check_sql(inputs, sql, params))
+
+
+_STYLES = {"qmark": "?", "numeric_dollar": "$", "named": ":"}  # the others take %s
 
 
 def _before_cursor_execute(conn: Any, cursor: Any, statement: str, parameters: Any,
@@ -78,6 +108,10 @@ def _before_cursor_execute(conn: Any, cursor: Any, statement: str, parameters: A
     for finding in check(statement, inputs, dialect):
         inputs.handle(finding)
     check_write(statement, parameters, inputs)
+    if idor.table_rules:
+        style = _STYLES.get(getattr(conn.dialect, "paramstyle", ""), "%s")
+        for one in parameters if executemany else (parameters,):
+            sql_owner.ask(sql_owner.question(statement, one, dialect, style), conn.connection.cursor)
 
 
 # rows the app reads back through SQLAlchemy, kept for the second-order check
@@ -98,7 +132,7 @@ def _watch_rows() -> bool:
                 stored.absorb(inputs, row)
                 yield row
         _fetchiter_impl._wiqa_rows = True  # type: ignore[attr-defined]
-        CursorResult._fetchiter_impl = _fetchiter_impl  # type: ignore[method-assign]
+        CursorResult._fetchiter_impl = functools.update_wrapper(_fetchiter_impl, original_iter)  # type: ignore[method-assign]
         done = True
     return done
 

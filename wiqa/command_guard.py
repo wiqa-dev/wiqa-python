@@ -212,6 +212,7 @@ def _describe(user: str) -> str:
     return "structure-change"
 
 
+@context.harmless()
 def _check(args: Any, shell: bool) -> None:
     inputs = context.current()
     if inputs is None or getattr(_local, "busy", False):
@@ -249,7 +250,6 @@ def _system(command: Any) -> int:
 def install() -> list[str]:
     if getattr(subprocess.Popen.__init__, "_wiqa", False):
         return []
-    _popen_init._wiqa = True  # type: ignore[attr-defined]
-    subprocess.Popen.__init__ = _popen_init  # type: ignore[method-assign]
-    os.system = _system
+    subprocess.Popen.__init__ = context.like(_popen_init, _original_popen_init)  # type: ignore[method-assign]
+    os.system = context.swapped(_system, _original_system, "os")
     return ["subprocess.Popen", "os.system"]

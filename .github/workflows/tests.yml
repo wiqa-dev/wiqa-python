@@ -26,6 +26,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: A second loopback address, which macOS does not have
+        if: runner.os == 'macOS'
+        run: sudo ifconfig lo0 alias 127.0.0.2
       - name: Build the Rust engine
         shell: bash
         run: bash scripts/build_engine.sh
@@ -35,3 +38,65 @@ jobs:
           pip install -e ".[dev]"
       - name: Run tests
         run: python -m pytest -q
+
+  # every driver against a real server
+  databases:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_USER: wiqa, POSTGRES_PASSWORD: wiqa, POSTGRES_DB: wiqa }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U wiqa" --health-interval 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env: { MYSQL_ROOT_PASSWORD: wiqa, MYSQL_DATABASE: wiqa }
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pwiqa" --health-interval 5s --health-retries 30
+      mongo:
+        image: mongo:8
+        ports: ["27017:27017"]
+    env:
+      WIQA_DATABASES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: bash scripts/build_engine.sh
+      - run: sudo apt-get install -y -q default-libmysqlclient-dev pkg-config
+      - run: pip install -e ".[dev]" mysqlclient
+      - run: python -m pytest -q -rs tests/test_databases.py
+
+  # the oldest and the newest version of each library Wiqa hooks, and the libraries' own test suites with Wiqa on
+  versions:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_USER: wiqa, POSTGRES_PASSWORD: wiqa, POSTGRES_DB: wiqa }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U wiqa" --health-interval 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env: { MYSQL_ROOT_PASSWORD: wiqa, MYSQL_DATABASE: wiqa }
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pwiqa" --health-interval 5s --health-retries 30
+      mongo:
+        image: mongo:8
+        ports: ["27017:27017"]
+    env:
+      WIQA_DATABASES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: bash scripts/build_engine.sh
+      - run: pip install -e ".[dev]" "pytest<9"
+      - run: python tests/versions/run.py
+      # what the suites themselves import; without Django, which wiqa would load and which then has no settings
+      - run: pip install coverage trio httpx2 blockbuster freezegun pytest-mock pytest-xdist pytest-codspeed trustme isal zlib_ng python-on-whales pyyaml itsdangerous python-multipart
+      - run: pip uninstall -y Django
+      - run: python tests/upstream/run.py pymysql pymongo aiohttp flask starlette jinja2
+      - run: WIQA_ONLY="tests/test_sql.py" python tests/upstream/run.py psycopg

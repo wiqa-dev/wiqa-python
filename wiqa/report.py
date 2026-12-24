@@ -31,6 +31,8 @@ KIND_AR = {
     "idor": "فتح بيانات مستخدم تاني",
     "brute-force": "تخمين باسوردات",
     "unsafe-deserialization": "بيانات بتشغّل كود",
+    "template-injection": "كود جوه القوالب",
+    "xml-external-entity": "XML بيقرا ملفات",
     "malicious-upload": "ملف مرفوع متنكر",
     "cross-site-request": "طلب من موقع تاني باسم المستخدم",
     "error-leak": "صفحة خطأ بتكشف تفاصيل",

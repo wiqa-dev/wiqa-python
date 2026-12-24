@@ -15,7 +15,7 @@ from wiqa.context import RequestInputs, activate, deactivate
 from wiqa.cross_site import check as cross_check
 from wiqa.cross_site import normalize_origins
 from wiqa.report import main as report_main
-from wiqa.upload_guard import Upload, check_upload, parse_multipart
+from wiqa.upload_guard import FormScan, Upload, check_upload
 
 PEER = ("203.0.113.7", 5000)
 JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(range(256)) * 40 + b"\xff\xd9"
@@ -74,9 +74,10 @@ def test_multipart_parsing_reads_fields_and_arabic_names():
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
             f"filename*=utf-8''%D8%B5%D9%88%D8%B1%D8%A9.jpg\r\nContent-Type: image/jpeg\r\n\r\n").encode()
     body += JPEG + f"\r\n--{boundary}--\r\n".encode()
-    fields, files = parse_multipart(body, f"multipart/form-data; boundary={boundary}")
-    assert fields == [("title", "كشري")]
-    assert files[0].filename == "صورة.jpg" and files[0].head == JPEG
+    form = FormScan.start(f"multipart/form-data; boundary={boundary}")
+    form.feed(body, last=True)
+    assert form.fields == [("title", "كشري"), ("file.filename", "صورة.jpg")]
+    assert form.findings == []
 
 
 def _upload_app(findings: list, **options) -> FastAPI:
@@ -102,11 +103,13 @@ async def test_upload_endpoint_blocks_disguised_files_and_keeps_real_ones():
 
 
 @pytest.mark.asyncio
-async def test_uploads_above_the_limit_pass_unread():
+async def test_uploads_above_the_limit_are_judged_as_the_app_reads_them():
     async with _client(_upload_app([], mode="block", max_upload=1_000)) as client:
         response = await client.post("/avatar", files={"file": ("big.jpg", b"<html><script>x()</script>" + JPEG,
                                                                 "image/jpeg")})
-    assert response.status_code == 200 and response.json()["size"] > 1_000
+        fine = await client.post("/avatar", files={"file": ("big.jpg", JPEG + b"x" * 5_000, "image/jpeg")})
+    assert response.status_code == 403
+    assert fine.status_code == 200 and fine.json()["size"] == len(JPEG) + 5_000
 
 
 @pytest.mark.asyncio
@@ -272,10 +275,19 @@ def test_psycopg_and_pymysql_f_string_injection_is_blocked():
 
 def test_psycopg2_connections_get_a_checking_cursor():
     import psycopg2
+
+    from wiqa import driver_guard
     import psycopg2.extensions
 
     install_guards()
-    assert issubclass(psycopg2.connect.cursor_class, psycopg2.extensions.cursor)
+    given = {}
+    psycopg2._connect, original = (lambda dsn, connection_factory=None, **kw: given.update(f=connection_factory)), psycopg2._connect
+    try:
+        psycopg2.connect("dbname=x")
+    finally:
+        psycopg2._connect = original
+    assert issubclass(given["f"], psycopg2.extensions.connection)
+    assert given["f"].cursor is driver_guard._Psycopg2Connection.cursor
 
 
 def test_drivers_do_nothing_outside_requests():

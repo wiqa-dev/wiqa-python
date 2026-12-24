@@ -22,6 +22,7 @@ _STRIPPED = re.compile(r"[\t\n\r]")  # browsers drop these anywhere in a URL
 _EDGES = re.compile(r"^[\x00- ]+|[\x00- ]+$")  # and these at both ends
 _SCRIPT_SCHEMES = ("javascript", "data", "vbscript")
 MIN_HOST_TEXT = 3
+_SLASHES = re.compile(r"^/{2,}")
 _SPECIAL = re.compile(r"^(https?):(/*)(.*)$", re.IGNORECASE | re.DOTALL)
 
 
@@ -52,6 +53,8 @@ def judge(location: str | None, inputs: context.RequestInputs | None,
     base = f"http://{next(iter(sorted(own)))}/"
     # browsers read any number of slashes after http:/https: as the start of a host ("https:///evil.com",
     # and "https:evil.com" when the page itself is http); Python's parser keeps them as a path
+    # and any number of them at the start of an address without a scheme ("///evil.com")
+    read = _SLASHES.sub("//", read)
     special = _SPECIAL.match(read)
     if special and (len(special.group(2)) >= 2 or special.group(1).lower() != "http"):
         read = f"{special.group(1)}://{special.group(3)}"

@@ -13,6 +13,7 @@ Arabic text and lists like "1,2,3" are never kept.
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import re
@@ -40,31 +41,39 @@ def _keep(inputs: context.RequestInputs, text: str) -> None:
     inputs.cache["stored_chars"] = used + len(text)
 
 
+@context.harmless()
 def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
     """Keep the risky text found in a database result: rows, a document, or a list of them."""
     if inputs is None or result is None:
         return
-    visited = [0]
-
-    def walk(node: Any, depth: int) -> None:
-        visited[0] += 1
-        if visited[0] > MAX_NODES or depth > MAX_DEPTH or node is None:
-            return
-        if isinstance(node, str):
-            _keep(inputs, node)
-        elif isinstance(node, dict):
-            for value in node.values():
-                walk(value, depth + 1)
-        elif isinstance(node, (list, tuple)):  # rows are tuples (DB-API) or Row objects (tuple-like)
-            for item in node:
-                walk(item, depth + 1)
-        elif hasattr(node, "_mapping"):  # a SQLAlchemy Row
-            for value in tuple(node):
-                walk(value, depth + 1)
-
-    walk(result, 0)
+    _absorb(inputs, result, 0, MAX_NODES)
 
 
+def _absorb(inputs, node, depth, remaining):
+    if remaining <= 0:
+        return remaining
+    remaining -= 1
+    if depth > MAX_DEPTH:
+        return remaining
+    if isinstance(node, str):
+        _keep(inputs, node)
+        return remaining
+    if isinstance(node, dict):
+        values = node.values()
+    elif isinstance(node, (list, tuple)):
+        values = node
+    elif hasattr(node, "_mapping") or type(node).__name__ in ("Row", "Record"):
+        values = tuple(node)
+    else:
+        return remaining
+    for value in values:
+        remaining = _absorb(inputs, value, depth + 1, remaining)
+        if remaining <= 0:
+            break
+    return remaining
+
+
+@context.harmless()
 def second_order(inputs: context.RequestInputs | None,
                  judge: Callable[[list[str]], Finding | None]) -> Finding | None:
     """The second-order finding for a statement or a command, or None. judge(values) -> Finding."""
@@ -94,7 +103,11 @@ def watch(original: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(original)
     def rows(*args: Any, **kwargs: Any) -> Any:
         result = original(*args, **kwargs)
-        absorb(context.current(), result)
+        if isinstance(result, asyncio.Future):  # aiomysql answers fetch* with a finished future
+            if result.done() and not result.cancelled() and result.exception() is None:
+                absorb(context.current(), result.result())
+        else:
+            absorb(context.current(), result)
         return result
     rows._wiqa_rows = True  # type: ignore[attr-defined]
     return rows
