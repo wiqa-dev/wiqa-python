@@ -14,7 +14,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
-from . import ban, context, cross_site, mass, mongo_guard, redirect, response_guard, sql_guard, upload_guard
+from . import allow, ban, context, cross_site, mass, mongo_guard, redirect, response_guard, sql_guard, upload_guard
 from .detect import Finding, scan_form, scan_json, scan_query
 from .messages import explain
 
@@ -72,6 +72,8 @@ class Engine:
         events_file: str | None = None,
         redirect_hosts: Iterable[str] | None = None,
         mass_assignment: str = "log",
+        internal_hosts: Iterable[str] | None = None,
+        html_fields: Mapping[str, Iterable[str]] | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -99,6 +101,8 @@ class Engine:
         self.events_file = events_file
         self.redirect_hosts = redirect.normalize_hosts(redirect_hosts)
         self.mass_assignment = mass_assignment
+        self.internal_hosts = allow.normalize_internal_hosts(internal_hosts)
+        self.allows_html = allow.html_rule(html_fields)
         self._events_lock = threading.Lock()
         self._warned: set[str] = set()
         if guard_queries:
@@ -137,13 +141,12 @@ class Engine:
         return secrets.token_hex(4)
 
     def scan_request(self, query_pairs: list[tuple[str, str]], body: Any,
-                     form_pairs: list[tuple[str, str]]) -> list[Finding]:
+                     form_pairs: list[tuple[str, str]], path: str = "/") -> list[Finding]:
         findings = scan_query(query_pairs)
         if body is not None and not isinstance(body, str):  # a text body is judged where the app uses it
             findings.extend(scan_json(body))
         findings.extend(scan_form(form_pairs))
-        return findings
-
+        return [f for f in findings if not self.allows_html(path, f)]
 
     def cross_site_check(self, method: str, headers: Mapping[str, str], path: str, ip: str | None,
                          ref: str) -> Finding | None:
@@ -166,6 +169,8 @@ class Engine:
         inputs.report = report
         inputs.notice = lambda finding: self.notice(finding, path, ip, ref)
         inputs.mass_assignment = self.mass_assignment
+        inputs.internal_hosts = self.internal_hosts
+        inputs.allows = lambda finding: self.allows_html(path, finding)
 
         def warn(finding: Finding) -> None:  # log-only findings (mass assignment in log mode), once each
             key = (finding.kind, finding.location, finding.detail)

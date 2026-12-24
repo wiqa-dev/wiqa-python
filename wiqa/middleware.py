@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
 from . import context
@@ -61,13 +61,15 @@ class WiqaMiddleware:
         events_file: str | None = None,
         redirect_hosts: Iterable[str] | None = None,
         mass_assignment: str = "log",
+        internal_hosts: Iterable[str] | None = None,
+        html_fields: Mapping[str, Iterable[str]] | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
                              max_upload, cross_site, trusted_origins, events_file,
-                             redirect_hosts, mass_assignment)
+                             redirect_hosts, mass_assignment, internal_hosts, html_fields)
 
     @property
     def mode(self) -> str:
@@ -108,7 +110,7 @@ class WiqaMiddleware:
             await _send(send, *engine.login_locked_response(locked, ref))
             return
 
-        findings = engine.scan_request(query_pairs, body, form_pairs) + (form.findings if form else [])
+        findings = engine.scan_request(query_pairs, body, form_pairs, path) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         for finding in findings:

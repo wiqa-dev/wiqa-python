@@ -107,7 +107,9 @@ async def test_uploads_above_the_limit_are_judged_as_the_app_reads_them():
     async with _client(_upload_app([], mode="block", max_upload=1_000)) as client:
         response = await client.post("/avatar", files={"file": ("big.jpg", b"<html><script>x()</script>" + JPEG,
                                                                 "image/jpeg")})
-    assert response.status_code == 200 and response.json()["size"] > 1_000
+        fine = await client.post("/avatar", files={"file": ("big.jpg", JPEG + b"x" * 5_000, "image/jpeg")})
+    assert response.status_code == 403
+    assert fine.status_code == 200 and fine.json()["size"] == len(JPEG) + 5_000
 
 
 @pytest.mark.asyncio

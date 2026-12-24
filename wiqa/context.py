@@ -76,6 +76,9 @@ class RequestInputs:
     warn: Callable[[Finding], None] | None = None
     # weaknesses in the app's code (weak hashing, JWT misuse): logged, never blocked, not an attack
     notice: Callable[[Finding], None] | None = None
+    # what the owner declared as wanted: (host, port) users may name, and fields that hold HTML
+    internal_hosts: frozenset[tuple[str, int]] = frozenset()
+    allows: Callable[[Finding], bool] = lambda finding: False
 
     def note(self, finding: Finding) -> None:
         if self.notice is not None:

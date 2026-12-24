@@ -88,6 +88,8 @@ That is all. The database guards install themselves for whichever drivers are pr
 - `guard_queries=False`: request checks only.
 - `redirect_hosts=["pay.example.com", ".example.com"]`: other sites the app may send visitors to (a leading dot allows every subdomain). See [Open redirects](#open-redirects).
 - `mass_assignment="log"`: `"block"` refuses the write in `block` mode, `"off"` turns the check off. See [Mass assignment](#mass-assignment).
+- `internal_hosts=["10.0.0.5:9100"]`: internal services users may name, exactly. Passes only when the user sent the address alone; a URL to it is still judged.
+- `html_fields={"/admin/posts/*": ["content", "blocks.html"]}`: body fields that hold HTML on purpose, by path (`*` is one part of it). Skips the XSS check only, so clean the HTML before showing it.
 - `max_body=8_000_000`: the largest JSON or form body that is read and judged. A bigger one is reported as `oversized-input` (and refused in `block`).
 
 ### What a blocked user sees

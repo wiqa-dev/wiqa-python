@@ -21,6 +21,7 @@ import ipaddress
 import re
 import socket
 import threading
+import unicodedata
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
@@ -29,6 +30,7 @@ from .detect import Finding
 
 _HOST = re.compile(r"^[A-Za-z0-9._\-\[\]:]+$")
 _IP_LIKE = re.compile(r"^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$", re.IGNORECASE)
+_IGNORED = re.compile("[\u00ad\u200b-\u200d\u2060\ufeff\ufe00-\ufe0f]")
 _local = threading.local()
 _original_getaddrinfo = socket.getaddrinfo
 _original_loop_getaddrinfo = asyncio.base_events.BaseEventLoop.getaddrinfo
@@ -41,7 +43,31 @@ def _clean(host: str) -> str:
 
 def user_hosts(strings: Iterable[str]) -> set[str]:
     """Hosts named by user values (URLs, host:port, bare hosts and IPs), worked out by the Rust engine."""
-    return _engine.user_hosts([v for v in strings if v])
+    sent = [v for v in strings if v]
+    return set(_engine.user_hosts(sent + [_normalized(v) for v in sent if not v.isascii()]))
+
+
+def _normalized(value: str) -> str:
+    """Full-width or circled digits, dots of other scripts, invisible characters: HTTP clients map them."""
+    mapped = _IGNORED.sub("", unicodedata.normalize("NFKC", value))
+    return mapped.replace("\u3002", ".").replace("\uff61", ".")
+
+
+def _is_named(host: str, hosts: set[str]) -> bool:
+    """Is this host, as a client writes it, one of hosts?"""
+    if host in hosts:
+        return True
+    if ":" in host:
+        try:
+            return str(ipaddress.ip_address(host.split("%")[0])) in hosts
+        except ValueError:
+            return False
+    if "xn--" in host:
+        try:
+            return host.encode("ascii").decode("idna") in hosts
+        except UnicodeError:
+            return False
+    return False
 
 
 def request_hosts(inputs: context.RequestInputs) -> set[str]:
@@ -69,14 +95,33 @@ def _followed(inputs: context.RequestInputs) -> set[str]:
     return inputs.cache.setdefault("ssrf_followed", set())
 
 
+_BARE = re.compile(r"\[?[\w.:\-]+\]?")
+
+
+def _declared(host: str, results: list[Any], inputs: context.RequestInputs) -> bool:
+    """internal_hosts: an internal service the owner lets users name. Passes only for this exact host and
+    port, and only when the user sent the address alone: a URL to it is still judged, because the path and
+    the scheme would then be the user's too."""
+    if not inputs.internal_hosts or not results:
+        return False
+    if not all((host, result[4][1]) in inputs.internal_hosts for result in results):
+        return False
+
+    def build(strings: list[str]) -> set[str]:
+        return user_hosts(v for v in strings if v not in inputs.header_values and not _BARE.fullmatch(v.strip()))
+    return not _is_named(host, inputs.derived("url_hosts", build))
+
+
 def check(host: Any, results: Iterable[Any], inputs: context.RequestInputs) -> list[Finding]:
     if isinstance(host, bytes):
         host = host.decode("idna", errors="replace")
     if not isinstance(host, str):
         return []
     name = _clean(host)
-    if name not in request_hosts(inputs) and name not in _followed(inputs):
-        return []
+    results = list(results)
+    if name not in _followed(inputs):
+        if not _is_named(name, request_hosts(inputs)) or _declared(name, results, inputs):
+            return []
     for result in results:
         try:
             address = result[4][0]
@@ -138,7 +183,7 @@ def follow(source: Any, target: Any) -> None:
         return
     if not target_host or not source_host:
         return
-    if source_host in request_hosts(inputs) or source_host in _followed(inputs):
+    if _is_named(source_host, request_hosts(inputs)) or source_host in _followed(inputs):
         _followed(inputs).add(target_host)
         if _is_ip(target_host):  # an IP is connected to without a name lookup in some clients
             _report(target_host, [(None, None, None, None, (target_host, 0))])

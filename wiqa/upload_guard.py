@@ -83,6 +83,6 @@ class FormScan:
             return
         if fresh:
             self.inputs.add_form(fresh)
-            findings += scan_form(fresh)
+            findings += [f for f in scan_form(fresh) if not self.inputs.allows(f)]
         for finding in findings:
             self.inputs.handle(finding)
