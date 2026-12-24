@@ -151,6 +151,12 @@ class WiqaMiddleware:
                 raise
             await _send(send, *engine.blocked_response(blocked.finding, ref))
         except Exception:
+            # the refusal came up inside another error: a task group (httpx's async client connects in one) wraps it
+            if inputs is not None and inputs.blocked is not None and not response.started:
+                engine.logger.debug("wiqa: a refused request ended in this error", exc_info=True)
+                if not response.replaced:
+                    await _send(send, *engine.blocked_response(inputs.blocked, ref))
+                return
             # Starlette/FastAPI with debug=True render the traceback page outside every middleware, where
             # Wiqa never sees it. Answer first with a plain 500; the error still goes up to be logged.
             app = scope.get("app")

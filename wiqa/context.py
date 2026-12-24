@@ -92,6 +92,7 @@ class RequestInputs(_Extensions):
     # IDOR: values the user used to name records (path segments, id-like fields), and who they are
     id_values: set[str] = field(default_factory=set)
     user_set: bool = False
+    no_user: bool = False  # counted as a request that never said who the user is
     admin: bool = False
     owners: frozenset[str] = frozenset()
     # password-like field values and cookie values: only compared in memory, never logged
@@ -618,6 +619,10 @@ def id_spellings(sent: str) -> set[str]:
         digits = plain.replace("-", "")
         if len(digits) == 32:
             spellings.add("-".join((digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:])))
+    if "," in text:  # ?ids=1,2,3 names three records
+        for one in text.split(","):
+            if one:
+                spellings |= id_spellings(one)
     return spellings
 
 

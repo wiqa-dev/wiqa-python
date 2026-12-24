@@ -113,6 +113,43 @@ def _declared(host: str, results: list[Any], inputs: context.RequestInputs) -> b
     return not _is_named(host, inputs.derived("url_hosts", build))
 
 
+_PORT = re.compile(r":\s*(\d+)")
+_SCHEME_PORTS = {"http:": 80, "ws:": 80, "https:": 443, "wss:": 443, "ftp:": 21}
+# a full URL after the first word: "see http://127.0.0.1:3000/x"
+_QUOTED_URL = re.compile(r"(?!\A)(?:https?|wss?|ftp)://\S+", re.IGNORECASE)
+
+
+def _only_mentioned(host: str, results: list[Any], inputs: context.RequestInputs) -> bool:
+    """A sentence that quotes a full URL ("it fails at http://127.0.0.1:3000/x") is judged only for a connection to a
+    port it mentions: the app's own call to a service on the same host is not the user's. Any other way to write a host
+    counts for every port, because the app could complete it: the address alone, one without a scheme, a URL the value
+    starts with, or one cut by a tab or a line end, which URL parsers drop."""
+    ports = {result[4][1] for result in results if len(result) > 4 and len(result[4]) > 1}
+    if not ports or not all(isinstance(port, int) and port for port in ports):
+        return False
+
+    def is_sentence(text: str) -> bool:
+        return len(text.split(None, 1)) > 1
+
+    def whole(strings: list[str]) -> set[str]:
+        return user_hosts(_QUOTED_URL.sub(" ", v.strip()) if is_sentence(v) else v
+                          for v in strings if v not in inputs.header_values)
+
+    def mentioned(strings: list[str]) -> set[int]:
+        found: set[int] = set()
+        for value in strings:
+            if value in inputs.header_values or not is_sentence(value):
+                continue
+            written = _normalized(value).lower()
+            for text in {written, re.sub(r"[\t\r\n]", "", written)}:
+                found.update(int(digits[-9:]) for digits in _PORT.findall(text))
+                found.update(port for scheme, port in _SCHEME_PORTS.items() if scheme in text)
+        return found
+    if _is_named(host, inputs.derived("whole_hosts", whole)):
+        return False
+    return not ports & inputs.derived("text_ports", mentioned)
+
+
 def check(host: Any, results: Iterable[Any], inputs: context.RequestInputs) -> list[Finding]:
     if isinstance(host, bytes):
         host = host.decode("ascii", errors="replace")
@@ -124,7 +161,8 @@ def check(host: Any, results: Iterable[Any], inputs: context.RequestInputs) -> l
     if results and all((name, result[4][1]) in allowed for result in results if len(result) > 4):
         return []
     if name not in _followed(inputs):
-        if not _is_named(name, request_hosts(inputs)) or _declared(name, results, inputs):
+        if not _is_named(name, request_hosts(inputs)) or _declared(name, results, inputs) \
+                or _only_mentioned(name, results, inputs):
             return []
     for result in results:
         try:

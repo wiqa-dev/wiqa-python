@@ -12,6 +12,17 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 
 > Early release (v0.12). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
+### New in 0.12
+
+- Someone else's record is caught when it comes back through a `JOIN`, a `WITH` or a subquery too, and when one statement holds several owned tables.
+- XML external entities in every way `lxml` reads a document, piece by piece too.
+- Ready wheels for Alpine Linux.
+- Fewer ordinary requests refused: checked lists of numbers or columns in SQL (`?ids=1,2,3`, `?sort=price,name`), typed JSON (`{"$oid": ...}`), OData (`?$top=10`), and a sentence that quotes a local URL.
+- A refusal inside an async client (`httpx.AsyncClient`) answers 403, not 500.
+- The log says so when `owned_by` is set and `set_user` is never called.
+
+**Updating:** `pip install -U wiqa`, then restart the app. Your code stays as it is. All changes: [releases](https://github.com/wiqa-dev/wiqa-python/releases).
+
 ## What it catches
 
 | Attack | Example | What happens without protection |
@@ -41,7 +52,7 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 ## How it decides (and why Arabic text is safe)
 
 1. **Request check:** every query-string, form and JSON value is scanned for XSS, ReDoS and MongoDB operators.
-2. **Query check:** Wiqa hooks pymongo/Motor, SQLAlchemy and Django's database connections, plus `subprocess`/`os.system`, file opens and outbound name resolution. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
+2. **Query check:** Wiqa hooks pymongo/Motor, SQLAlchemy, Django's database connections and the SQL drivers themselves, plus `subprocess`/`os.system`, file opens and outbound name resolution. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
 
 3. **Everything the user can send counts:** query, form, JSON and text bodies, cookies, custom `X-` headers and uploaded file names, plus the same values trimmed, lower-cased, base64-decoded or parsed as JSON. No length or count limit exists for an attacker to pad past: the whole request is read up to `max_body` (8 MB), and a request bigger or deeper than Wiqa can read is reported as `oversized-input` instead of being passed on unread.
 
@@ -82,7 +93,7 @@ application = WiqaWSGIMiddleware(get_wsgi_application(), mode="monitor")
 
 Both take exactly the same options as `WiqaMiddleware` below.
 
-That is all. The database guards install themselves for whichever drivers are present (pymongo, Motor, SQLAlchemy, Django). If you use CORS, add Wiqa **before** `CORSMiddleware` so blocked responses still carry CORS headers.
+That is all. The database guards install themselves for whichever drivers are present (pymongo, Motor, SQLAlchemy, Django and the PostgreSQL, MySQL and SQLite drivers). If you use CORS, add Wiqa **before** `CORSMiddleware` so blocked responses still carry CORS headers.
 
 - `monitor`: nothing changes for your users. Each finding is logged on the `wiqa` logger, with the reason and how to fix it.
 - `block`: the request gets `403` before the query reaches the database, even if your code catches exceptions with `try/except Exception`.
@@ -157,7 +168,7 @@ SQL written by hand, and SQLAlchemy's and Django's bulk `update()`/`delete()`: n
 owned_by("orders", "owner_id", sql=True)
 ```
 
-Before a `SELECT`, `UPDATE` or `DELETE` on that one table that names records by an id from the request, Wiqa reads their owner column with one extra query on the same connection. In `block` mode, if that query fails (a timeout, a lost connection), your statement does not run and your code gets the database's error. When the column does not exist the rule is switched off, with a warning.
+Before a `SELECT`, `UPDATE` or `DELETE` that names that table's records by an id from the request, Wiqa reads their owner column with one extra query on the same connection. The record may come from a joined table, a `WITH` or a subquery. In `block` mode, if that query fails (a timeout, a lost connection), your statement does not run and your code gets the database's error. When the column does not exist the rule is switched off, with a warning.
 
 New rule on a live app? Start it with `owned_by("orders", "owner_id", monitor=True)`: that rule only logs, even when the middleware is in `block`, so you can check a week of logs before enforcing it.
 
@@ -167,7 +178,7 @@ New rule on a live app? Start it with `owned_by("orders", "owner_id", monitor=Tr
 app.add_middleware(WiqaMiddleware, mode="block", login_limit=5, login_minutes=15)
 ```
 
-- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) on one account from one address, that login endpoint answers `429` for that address for `login_minutes`. A success on that same account clears its count (typos are forgiven); logging into your own account does not clear guesses at someone else's, and 4× `login_limit` failures across any accounts lock the address too. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default.
+- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) on one account from one address, that login endpoint answers `429` for that address for `login_minutes`. A success on that same account clears its count (typos are forgiven); logging into your own account does not clear guesses at someone else's, and 4× `login_limit` failures across any accounts lock the address too. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default. A sign-in from the server itself (`127.0.0.1`) is never locked, so try it from another address.
 - `hide_errors` (on by default): in `block`, a 5xx page that shows a traceback, a debug page or a database error name is replaced with a short message and a `reference`; the original is logged. Clean error responses pass untouched. In `monitor` it is only logged.
 - Settings, warned once per process in the log: a session cookie without `HttpOnly` (or without `Secure` over HTTPS), CORS that sends credentials to `*` or `null`, and `DEBUG` left on.
 
@@ -217,7 +228,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 648 tests
+.venv/bin/python -m pytest -q            # 653 tests
 ```
 
 ## What it does not do (yet)
@@ -227,7 +238,9 @@ python -m venv .venv
 - With WSGI (Flask, Django), an answer sent as a generator is guarded while it is made. A refusal after its first piece was sent stops the query, but the status is already on its way, so the visitor gets a cut answer instead of a 403.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
-- IDOR in SQL needs `sql=True`. Joined tables, `WITH` and subqueries whose rows are returned are checked; a record that only decides which other rows are returned (`WHERE order_id IN (SELECT id FROM orders WHERE id = %s)`) is not, nor is one an aggregate reaches after its first `$match`. A condition on another joined table that rows have to meet (`JOIN members m ON m.order_id = o.id AND m.user_id = ?`) counts as the app's own check when its column has the owner's name.
+- IDOR in SQL needs `sql=True`. Joined tables, `WITH` and subqueries whose rows are returned are checked; a record that only decides which other rows are returned (`WHERE order_id IN (SELECT id FROM orders WHERE id = %s)`) is not, nor is one an aggregate reaches after its first `$match`. A condition on another joined table that rows have to meet (`JOIN members m ON m.order_id = o.id AND m.user_id = ?`) counts as the app's own check when its column has the owner's name. Only a condition every row has to meet, written with `=`, `IN` or `= ANY`, names a record: `OR`, `BETWEEN`, `LIKE` and a `CAST` around the id are not read, so filter by the owner there.
+- A text without spaces that is a regular expression with a nested quantifier (`(a+)+`) is refused in block mode wherever it is sent, a comment on a programming forum included. Inside a sentence it passes.
+- The user's text that is only an internal address (`127.0.0.1`), while the same request makes the app call a service on that address: the call is refused, unless you list the service in `internal_hosts`. A sentence that quotes a full URL on another port (`it fails at http://127.0.0.1:3000/x`) passes.
 - SSRF: the host the user sent is checked after DNS, and redirects that `requests`, `httpx`, `aiohttp`, `urllib3` and `urllib` follow are checked hop by hop, so a public URL that redirects to an internal address is stopped. Redirects in other HTTP clients, and clients with a network stack of their own (`pycurl`), are not hooked. Hosts in `Referer`/`User-Agent` are never treated as user-chosen.
 - XML external entities are checked in every way `lxml` reads a document (`iterparse` and `parser.feed()` too), except a file named by its path, a stream that cannot be rewound, and parser classes taken from `lxml` before `import wiqa`.
 - Open redirects are judged on the `Location` header. A redirect done in the page itself (a meta refresh, `window.location` in script) is not.
@@ -251,8 +264,8 @@ python -m venv .venv
 - **Done in 0.9:** disguised uploads, cross-site requests, psycopg/asyncpg/PyMySQL, the Arabic monthly report.
 - **Done in 0.10:** the checks moved to the Rust engine shared with [wiqa-node](https://github.com/wiqa-dev/wiqa-node); open redirects, mass assignment and second-order injection; SSRF through redirects; cookies, custom headers, text bodies, base64 and JSON inside values; no size limit left for padding to hide an attack behind.
 - **Done in 0.11:** uploads of any size judged piece by piece; ownership in SQL written by hand, bulk statements and aggregates; template injection and XML external entities; `internal_hosts`, `html_fields`, `bans_file`; streamed Flask and Django answers; redirects in aiohttp and urllib3; uvloop.
-- **Done in 0.12:** ownership through joins, `WITH` and subqueries; XML read piece by piece; wheels for Alpine Linux.
-- **Next:** real-world runs, an optional dashboard, WhatsApp alerts.
+- **Done in 0.12:** ownership through joins, `WITH` and subqueries; XML read piece by piece; wheels for Alpine Linux; fewer ordinary requests refused.
+- **Next:** PHP and Laravel, as a library of its own.
 
 ## Security
 
@@ -280,7 +293,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 - **حقن أوامر السيرفر** (command injection)، زي `; cat /etc/passwd` في أمر بيتنفذ بـ `shell=True`.
 - **الخروج من الفولدر** (path traversal)، زي `../../.env` في اسم ملف.
 - **SSRF**، يعني رابط من اليوزر يخلّي السيرفر يكلّم حاجة داخلية زي `169.254.169.254` أو `localhost`.
-- **IDOR**، يعني يوزر يغيّر الرقم في الرابط ويفتح طلب أو فاتورة بتاعة حد تاني. ده بيشتغل لما تقول للمكتبة مين اليوزر (`set_user`) وإيه اللي ليه صاحب (`owned_by`). واللي بيفتح حاجاته هو بالترتيب عمره ما بيتمنع.
+- **IDOR**، يعني يوزر يغيّر الرقم في الرابط ويفتح طلب أو فاتورة بتاعة حد تاني. ده بيشتغل لما تقول للمكتبة مين اليوزر (`set_user`) وإيه اللي ليه صاحب (`owned_by`). وبتمسكه كمان لو السجل جه عن طريق JOIN أو subquery، لو عرّفت الجدول بـ `sql=True`. واللي بيفتح حاجاته هو بالترتيب عمره ما بيتمنع.
 - **تخمين الباسورد** (`login_limit`)، وصفحات الخطأ اللي بتطلّع أسرار الكود، وإعدادات خطر زي cookie من غير HttpOnly أو DEBUG شغال.
 - **ملفات متنكرة**: صورة هي في الحقيقة صفحة فيها كود، أو SVG فيه سكريبت، أو ملف PHP.
 - **طلب من موقع تاني باسم المستخدم** (CSRF): بيتسجل بس افتراضيًا عشان التكاملات، وتقدر تشغّل المنع بـ `cross_site="block"`.
@@ -310,7 +323,9 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 اتصال `sqlite3` أو `psycopg2` مفتوح قبل سطر `import wiqa` مش بيتفحص، واللوج بيقولك. خلّي `import wiqa` فوق السطر اللي بيفتح الاتصال.
 
-SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg ومكتبات MySQL الأربعة وsqlite3 وaiosqlite. والـ SSRF بقى بيمسك الرابط اللي بيعمل redirect لعنوان داخلي مع requests وhttpx وurllib. وفيه نسخ جاهزة لـ Linux وmacOS وWindows، أما Alpine فلازم تبني المحرك بنفسك. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده، إلا لو حددت `bans_file` فبيفضل بعد الـ restart ويمشي على كل الـ processes. وهي مش بديل إنك تصلّح الكود.
+SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg ومكتبات MySQL الأربعة وsqlite3 وaiosqlite. والـ SSRF بقى بيمسك الرابط اللي بيعمل redirect لعنوان داخلي مع requests وhttpx وaiohttp وurllib. وفيه نسخ جاهزة لـ Linux (وAlpine كمان) وmacOS وWindows. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده، إلا لو حددت `bans_file` فبيفضل بعد الـ restart ويمشي على كل الـ processes. وهي مش بديل إنك تصلّح الكود.
+
+**التحديث:** `pip install -U wiqa` وبعدها restart، والكود بتاعك مش بيتغير فيه حاجة.
 
 لو لقيت ثغرة في وِقاء نفسها، شوف [SECURITY.md](SECURITY.md).
 

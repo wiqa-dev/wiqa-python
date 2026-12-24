@@ -22,9 +22,13 @@ from urllib.parse import unquote
 # oversized-input rather than half-checked (padding must never hide a payload).
 MAX_DEPTH = 256
 MAX_NODES = 500_000
-# JSON Schema / OpenAPI keywords start with "$" but are not MongoDB operators
+# These start with "$" but do nothing in a MongoDB filter: JSON Schema and OpenAPI, and typed values as MongoDB
+# exports them ({"$oid": "..."})
 SCHEMA_KEYS = frozenset({"$schema", "$ref", "$id", "$anchor", "$defs", "$comment", "$vocabulary", "$dynamicRef",
-                         "$dynamicAnchor"})
+                         "$dynamicAnchor", "$oid", "$date", "$numberLong", "$numberInt", "$numberDouble",
+                         "$numberDecimal", "$binary", "$uuid", "$timestamp", "$minKey", "$maxKey", "$symbol"})
+# OData (?$top=10): a name in the address, whose value is text. In a JSON body $filter is a MongoDB expression.
+ODATA_KEYS = frozenset({"$filter", "$select", "$top", "$skip", "$orderby", "$count", "$expand", "$format", "$search"})
 
 # A group that contains a quantifier and is itself quantified: (a+)+, (\w*)*, (.+){2,}
 _NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,?\d*\})")
@@ -127,7 +131,7 @@ def _pairs(pairs, prefix):
         match = _BRACKET_OPERATOR.search(key)
         if match:
             yield Finding("nosql-operator", prefix + "." + key.split("[", 1)[0], match.group(1))
-        elif is_operator_key(key):
+        elif is_operator_key(key) and not (prefix == "query" and key in ODATA_KEYS):
             yield Finding("nosql-operator", prefix + "." + key, key)
         if _VALUE_MARKERS.search(value):
             yield value, prefix + "." + key
