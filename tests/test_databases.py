@@ -99,7 +99,11 @@ def test_psycopg_async():
     async def main():
         async with await psycopg.AsyncConnection.connect(dbname="wiqa", **PG) as connection:
             await judge(dbapi(connection))
-    asyncio.run(main())
+    loop = asyncio.SelectorEventLoop()  # psycopg's async side does not run on Windows' default loop
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()
 
 
 def test_psycopg2():

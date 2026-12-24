@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterable
 from . import _engine, context, idor
 from .detect import Finding
 
+MANY = 1_000
 MARK = "/* wiqa owner */ "
 _SIMPLE = re.compile(r"[a-z_][a-z0-9_]*")
 _broken: set[idor.TableRule] = set()  # rules whose lookup failed: reported once, then left out
@@ -67,12 +68,15 @@ class Question:
 
     def failed(self, error: Exception) -> None:
         """A database that says the column does not exist turns the rule off (asking again would only break the
-        app's transaction). Anything else (a timeout, a lost connection) concerns this statement alone."""
+        app's transaction). After anything else (a timeout, a lost connection) nobody knows whose record it is: in
+        block mode the statement does not run, and the app gets the database's error as its own."""
         log = logging.getLogger("wiqa").warning
         if self.rule.field.lower() in str(error).lower():
             _broken.add(self.rule)
             log("wiqa: %s has no column %s (%s), so owned_by(%r, %r) is off for SQL",
                 self.table, self.rule.field, error, self.table, self.rule.field)
+        elif self.inputs.mode == "block" and not self.rule.monitor:
+            raise error
         else:
             log("wiqa: the owner of %s could not be read (%s), so this statement ran unchecked", self.table, error)
 
@@ -119,10 +123,14 @@ def question(sql: Any, params: Any, dialect: str, style: str) -> Question | None
     values = [v for v in values if idor.is_named([v], inputs) and (table, str(v)) not in inputs.judged]
     if not values:
         return None
+    # servers take tens of thousands of parameters at most: whole numbers in a long list are written out
+    inline = len(values) > MANY and all(type(v) is int for v in values)
     marks = {"$": [f"${i + 1}" for i in range(len(values))], ":": [f":w{i}" for i in range(len(values))]}
     wanted = "*" if rule.shared_if else f"{_quoted(rule.field, column)} AS wiqa_owner"
-    text = f"{MARK}SELECT {wanted} FROM {written} WHERE {column} IN ({', '.join(marks.get(style, [style] * len(values)))})"
+    text = f"{MARK}SELECT {wanted} FROM {written} WHERE {column} IN ({', '.join(map(str, values) if inline else marks.get(style, [style] * len(values)))})"
     bound = {f"w{i}": v for i, v in enumerate(values)} if style == ":" else values
+    if inline:
+        bound = type(bound)()
     return Question(rule, table, text, values, bound, inputs)
 
 

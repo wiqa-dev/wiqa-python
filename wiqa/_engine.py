@@ -90,7 +90,8 @@ def call(op: int, args: Iterable[object]) -> str:
 
 
 class Scan:
-    """An upload judged while it arrives: Scan("file", field, name, type) or Scan("multipart", boundary).
+    """An upload judged while it arrives: Scan("file", field, name, type) or Scan("multipart", the
+    request's Content-Type).
 
     push(piece) and finish() return what the piece revealed: ("finding", field, detail), ("field", name,
     value), ("file", field, name) or ("overflow", "", ""). One thread at a time.

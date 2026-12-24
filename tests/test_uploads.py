@@ -129,3 +129,10 @@ def test_wsgi_reads_by_line_and_never_past_the_length():
                "wsgi.input": Socket(body + b"next request"), "wsgi.url_scheme": "http"}
     list(WiqaWSGIMiddleware(app, mode="block", max_upload=SMALL)(environ, lambda *a: None))
     assert b"".join(got) == body
+
+
+def test_a_boundary_hidden_in_another_parameter_is_refused():
+    from wiqa.upload_guard import FormScan
+    scan = FormScan.start('multipart/form-data; x="boundary=AAA"; boundary=BB')
+    scan.feed(b'--BB\r\nContent-Disposition: form-data; name="f"; filename="a.png"\r\n\r\n<html><script>x</script>\r\n--BB--\r\n')
+    assert [f.detail for f in scan.findings] == ["malformed"]

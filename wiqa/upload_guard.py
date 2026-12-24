@@ -18,14 +18,12 @@ The file name also joins the request's strings, so the path guard sees "../../et
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 
 from . import _engine, context
 from .detect import Finding, scan_form
 
 DEFAULT_MAX_UPLOAD = 20_000_000
-_BOUNDARY = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -63,8 +61,8 @@ class FormScan:
 
     @classmethod
     def start(cls, content_type: str) -> FormScan | None:
-        match = _BOUNDARY.search(content_type)
-        return cls(_engine.Scan("multipart", match.group(1) or match.group(2))) if match else None
+        # which boundary it names is the engine's to say (multipart.rs); without one no parser can read the body
+        return cls(_engine.Scan("multipart", content_type)) if "boundary" in content_type.lower() else None
 
     def feed(self, piece: bytes, last: bool = False) -> None:
         """Judges a piece the app has not seen yet. Raises WiqaBlocked in block mode once the app runs."""

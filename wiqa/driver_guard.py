@@ -109,14 +109,29 @@ def _params(args: tuple, kwargs: dict) -> Any:
     return None
 
 
+def _rows_kept(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    """executemany's rows as a list: a generator can be read once only, and we look before the driver does."""
+    if context.current() is None:
+        return args, kwargs
+    if len(args) > 1:
+        return (args[0], _listed(args[1]), *args[2:]), kwargs
+    return args, {k: v if k in ("query", "command", "operation", "timeout") else _listed(v) for k, v in kwargs.items()}
+
+
+def _listed(rows: Any) -> Any:
+    return list(rows) if hasattr(rows, "__next__") else rows
+
+
 def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
     if getattr(original, "_wiqa", False):
         return original
     if inspect.iscoroutinefunction(original):
         @functools.wraps(original)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            _check(_query(args, kwargs), dialect, self, _params(args, kwargs))
             many = original.__name__ == "executemany"
+            if many:
+                args, kwargs = _rows_kept(args, kwargs)
+            _check(_query(args, kwargs), dialect, self, _params(args, kwargs))
             asyncpg = original.__module__.startswith("asyncpg")
             params = list(args[1:]) if asyncpg and not many else _params(args, kwargs)
             for asked in _questions(_query(args, kwargs), params, dialect, "$" if asyncpg else "%s", self, many):
@@ -130,9 +145,12 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
 
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        many = original.__name__ == "executemany"
+        if many:
+            args, kwargs = _rows_kept(args, kwargs)
         params = _params(args, kwargs)
         _check(_query(args, kwargs), dialect, self, params)
-        for asked in _questions(_query(args, kwargs), params, dialect, "%s", self, original.__name__ == "executemany"):
+        for asked in _questions(_query(args, kwargs), params, dialect, "%s", self, many):
             sql_owner.ask(asked, _new_cursor(self))
         return original(self, *args, **kwargs)
     wrapper._wiqa = True  # type: ignore[attr-defined]

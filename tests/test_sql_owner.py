@@ -157,13 +157,41 @@ def test_psycopg2_checks_the_cursor_classes_an_app_names():
         assert issubclass(cls, factory) and cls.execute is driver_guard._Psycopg2Cursor.execute
 
 
-def test_a_passing_failure_does_not_turn_the_rule_off(caplog):
+@pytest.mark.parametrize("mode", ["monitor", "block"])
+def test_when_the_owner_cannot_be_read(mode, caplog):
     sql = "select total from orders where id = ?"
 
     def lose_the_connection():
+        context.current().mode = mode
         sql_owner.question(sql, (2,), "sqlite", "?").failed(TimeoutError("the server did not answer"))
 
     with caplog.at_level(logging.WARNING, "wiqa"):
-        as_ali({"id": 2}, lose_the_connection)
-    assert "unchecked" in caplog.text
-    assert as_ali({"id": 2}, lambda: database().execute(sql, (2,))) == "idor"
+        if mode == "block":  # nobody knows whose record it is, so the statement does not run
+            with pytest.raises(TimeoutError):
+                as_ali({"id": 2}, lose_the_connection)
+        else:
+            as_ali({"id": 2}, lose_the_connection)
+            assert "unchecked" in caplog.text
+    assert as_ali({"id": 2}, lambda: database().execute(sql, (2,))) == "idor"  # the rule stays on
+
+
+def test_a_victim_hidden_in_a_very_long_list():
+    ids = [2, *range(1000, 71_000)]
+
+    def ask():
+        asked = sql_owner.question("delete from orders where id = ANY(%s)", (ids,), "postgresql", "%s")
+        assert asked.params == []
+        asked.judge([dict(zip(("wiqa_owner",), row)) for row in database().execute(asked.text).fetchall()])
+    assert as_ali({"ids": ids}, ask) == "idor"
+
+
+def test_a_generator_of_rows_reaches_the_driver_whole():
+    class Cursor:
+        connection = None
+
+        def executemany(self, query, params):
+            return list(params)
+
+    run = driver_guard._wrap(Cursor.executemany, "mysql")
+    rows = [(1, "a"), (2, "b")]
+    assert as_ali({"q": "x"}, lambda: run(Cursor(), "insert into orders values (%s, %s)", (r for r in rows))) == rows
