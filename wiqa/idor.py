@@ -12,11 +12,11 @@ never fire. Requests where set_user was not called (anonymous endpoints) are not
 Repeated IDOR findings count as attacks, so ban_after bans a client walking through other users' ids,
 while a client walking through their own never collects a single strike.
 
-Covered: MongoDB (find, find_one, find_one_and_*, update_*, replace_one, delete_*, and any query that
+Covered: MongoDB (reads, writes, bulk_write, aggregate by its first $match stages, and any query that
 filters on another user's owner value), SQLAlchemy ORM objects (load event) and Django models
 (post_init). Writes on MongoDB are checked before they run, with one extra lookup of the owner field; a
-read whose projection leaves the owner out gets the same lookup. Not covered: aggregate and bulk_write,
-and bulk update()/delete() or .values() in SQLAlchemy and Django, which load no objects.
+read whose projection leaves the owner out gets the same lookup. Not covered: bulk update()/delete() or
+.values() in SQLAlchemy and Django, which load no objects, and SQL written by hand.
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ MONGO_WRITE_ONE = ("update_one", "replace_one", "delete_one",
                    "find_one_and_update", "find_one_and_replace", "find_one_and_delete")
 MONGO_READ_ONE = ("find_one",)
 MONGO_READ_MANY = ("find",)
-MONGO_MANY = ("find", "update_many", "delete_many")
+MONGO_MANY = ("find", "update_many", "delete_many", "aggregate")
 RECORD_KEYS = ("_id", "id", "uuid", "pk")
 
 
@@ -172,7 +172,7 @@ class MongoPlan:
     all_named: bool = True  # every id in the filter came from the user
 
 
-def mongo_before(collection: Any, method: str, spec: Any) -> MongoPlan | None:
+def mongo_before(collection: Any, method: str, spec: Any, where: str | None = None) -> MongoPlan | None:
     """Checks that need no database access; returns what to do around the call.
 
     For a call that touches many records only the record's own id counts: a list by a parent's id (the
@@ -184,7 +184,7 @@ def mongo_before(collection: Any, method: str, spec: Any) -> MongoPlan | None:
     rule = mongo_rule(collection)
     if rule is None:
         return None
-    location = f"mongo.{getattr(collection, 'name', '?')}.{method}"
+    location = f"mongo.{getattr(collection, 'name', '?')}.{where or method}"
     # find_one(some_id) is pymongo shorthand for {"_id": some_id}
     fields = _filter_fields(spec) if isinstance(spec, dict) else [("_id", spec)]
     owner_values = [v for k, v in fields if k == rule.field]
@@ -205,11 +205,21 @@ def mongo_before(collection: Any, method: str, spec: Any) -> MongoPlan | None:
         return None
     return MongoPlan(
         rule, location, many,
-        lookup=method in MONGO_WRITE_ONE or (many and method not in MONGO_READ_MANY),
+        lookup=method in MONGO_WRITE_ONE or (many and method not in MONGO_READ_MANY),  # an aggregate may reshape its records
         inspect_result=method in MONGO_READ_ONE,
         keys=tuple(dict.fromkeys(k for k, _ in candidates)) if many else (),
         all_named=all(is_named([v], inputs) for v in values),
     )
+
+
+def pipeline_filter(pipeline: Any) -> dict | None:
+    """The records an aggregate starts from: its $match stages up to the first stage of another kind."""
+    matches = []
+    for stage in pipeline if isinstance(pipeline, (list, tuple)) else ():
+        if not isinstance(stage, dict) or not isinstance(stage.get("$match"), dict):
+            break
+        matches.append(stage["$match"])
+    return {"$and": matches} if matches else None
 
 
 def _named_record(plan: MongoPlan, doc: dict, inputs: context.RequestInputs) -> bool:

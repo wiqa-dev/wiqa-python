@@ -32,8 +32,10 @@ QUERY_ARGS = ("filter", "update", "pipeline", "replacement")
 METHODS = (
     "find", "find_one", "find_raw_batches", "count_documents", "distinct", "aggregate", "aggregate_raw_batches",
     "update_one", "update_many", "replace_one", "delete_one", "delete_many",
-    "find_one_and_update", "find_one_and_replace", "find_one_and_delete", "watch", "insert_one", "insert_many",
+    "find_one_and_update", "find_one_and_replace", "find_one_and_delete", "watch", "insert_one", "insert_many", "bulk_write",
 )
+BULK = {"UpdateOne": "update_one", "UpdateMany": "update_many", "ReplaceOne": "replace_one",
+        "DeleteOne": "delete_one", "DeleteMany": "delete_many"}
 WRITE_ARGS = ("update", "replacement", "document", "documents")
 RETURNS_DOCUMENT = ("find_one", "find_one_and_update", "find_one_and_replace", "find_one_and_delete")
 CURSOR_METHODS = ("next", "__next__", "__anext__", "to_list")
@@ -96,8 +98,8 @@ def _js_has_user_text(value: Any, inputs: context.RequestInputs) -> bool:
     return any(len(s) >= MIN_JS_TAINT_LEN and s in code for s in inputs.strings)
 
 
-def _guard(collection: Any, method: str, signature: inspect.Signature, args: tuple, kwargs: dict) -> Any:
-    """Injection checks on the query documents; returns the filter (for the IDOR check) or None."""
+def _guard(collection: Any, method: str, signature: inspect.Signature, args: tuple, kwargs: dict) -> dict | None:
+    """Injection checks on the query documents; returns the call's arguments (for the IDOR check) or None."""
     inputs = context.current()
     if inputs is None:
         return None
@@ -119,7 +121,34 @@ def _guard(collection: Any, method: str, signature: inspect.Signature, args: tup
     for arg in WRITE_ARGS:
         if bound.get(arg) is not None:
             mass.raise_(inputs, mass.check_document(inputs, bound[arg], f"mongo.{name}.{method}"))
-    return bound.get("filter")
+    for operation in _operations(bound):
+        for document in (getattr(operation, "_filter", None), getattr(operation, "_doc", None)):
+            for finding in check(document, inputs, f"mongo.{name}.{method}") if document is not None else ():
+                inputs.handle(finding)
+        written = getattr(operation, "_doc", None)
+        if written is not None:
+            mass.raise_(inputs, mass.check_document(inputs, written, f"mongo.{name}.{method}"))
+    return bound
+
+
+def _operations(bound: dict) -> list[Any]:
+    """The operations of a bulk_write."""
+    requests = bound.get("requests")
+    return list(requests) if isinstance(requests, (list, tuple)) else []
+
+
+def _plans(collection: Any, method: str, bound: dict | None) -> list[tuple[idor.MongoPlan, Any]]:
+    """The ownership checks around one call, each with the filter it is about."""
+    if bound is None:
+        return []
+    if method == "bulk_write":
+        asked = [(BULK.get(type(op).__name__), getattr(op, "_filter", None)) for op in _operations(bound)]
+    elif method == "aggregate":
+        asked = [(method, idor.pipeline_filter(bound.get("pipeline")))]
+    else:
+        asked = [(method, bound.get("filter"))]
+    found = [(idor.mongo_before(collection, name, spec, method), spec) for name, spec in asked if name and spec is not None]
+    return [(plan, spec) for plan, spec in found if plan is not None]
 
 
 # the driver calling itself (find_one runs find) and wiqa's own lookups are not the app's calls
@@ -183,19 +212,20 @@ def _wrap(original: Callable, method: str) -> Callable:
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
             if _inside.get():
                 return await original(self, *args, **kwargs)
-            spec = _guard(self, method, signature, args, kwargs)
-            plan = idor.mongo_before(self, method, spec) if spec is not None else None
-            if plan is not None and plan.lookup:
-                with _quiet():
-                    projection = idor.mongo_projection(plan)
-                    owners = [d async for d in self.find(spec, projection)] if plan.many \
-                        else [await self.find_one(spec, projection)]
-                for doc in owners:
-                    idor.mongo_check_doc(plan, doc)
+            plans = _plans(self, method, _guard(self, method, signature, args, kwargs))
+            for plan, spec in plans:
+                if plan.lookup:
+                    with _quiet():
+                        projection = idor.mongo_projection(plan)
+                        owners = [d async for d in self.find(spec, projection)] if plan.many \
+                            else [await self.find_one(spec, projection)]
+                    for doc in owners:
+                        idor.mongo_check_doc(plan, doc)
             with _quiet():
                 result = await original(self, *args, **kwargs)
-            if plan is not None and plan.inspect_result:
-                await _judge_async(self, plan, spec, [result], _order(kwargs))
+            for plan, spec in plans:
+                if plan.inspect_result:
+                    await _judge_async(self, plan, spec, [result], _order(kwargs))
             if method in RETURNS_DOCUMENT:
                 stored.absorb(context.current(), result)
             return result
@@ -205,20 +235,21 @@ def _wrap(original: Callable, method: str) -> Callable:
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         if _inside.get():
             return original(self, *args, **kwargs)
-        spec = _guard(self, method, signature, args, kwargs)
-        plan = idor.mongo_before(self, method, spec) if spec is not None else None
-        if plan is not None and plan.lookup:
-            with _quiet():
-                projection = idor.mongo_projection(plan)
-                owners = list(self.find(spec, projection)) if plan.many else [self.find_one(spec, projection)]
-            for doc in owners:
-                idor.mongo_check_doc(plan, doc)
+        plans = _plans(self, method, _guard(self, method, signature, args, kwargs))
+        for plan, spec in plans:
+            if plan.lookup:
+                with _quiet():
+                    projection = idor.mongo_projection(plan)
+                    owners = list(self.find(spec, projection)) if plan.many else [self.find_one(spec, projection)]
+                for doc in owners:
+                    idor.mongo_check_doc(plan, doc)
         with _quiet():
             result = original(self, *args, **kwargs)
-        if plan is not None and plan.inspect_result:
-            _judge(self, plan, spec, [result], _order(kwargs))
-        elif plan is not None and method == "find":
-            result._wiqa_plan = (self, plan, spec)  # judged when the cursor reads its documents
+        for plan, spec in plans:
+            if plan.inspect_result:
+                _judge(self, plan, spec, [result], _order(kwargs))
+            elif method == "find":
+                result._wiqa_plan = (self, plan, spec)  # judged when the cursor reads its documents
         if method in RETURNS_DOCUMENT:
             stored.absorb(context.current(), result)
         return result
