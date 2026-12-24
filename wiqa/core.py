@@ -144,8 +144,6 @@ class Engine:
         findings.extend(scan_form(form_pairs))
         return findings
 
-    def scan_uploads(self, uploads: list[upload_guard.Upload]) -> list[Finding]:
-        return upload_guard.check_uploads(uploads)
 
     def cross_site_check(self, method: str, headers: Mapping[str, str], path: str, ip: str | None,
                          ref: str) -> Finding | None:

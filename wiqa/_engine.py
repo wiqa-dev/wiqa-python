@@ -2,8 +2,8 @@
 
 The structural checks (SQL, shell, argv, path, SSRF hosts and address classes, ReDoS and XSS patterns)
 run in the same Rust engine that wiqa-node uses through WebAssembly, so both libraries give the same
-answer for the same input. Everything else (hooks, request context, the response checks, IDOR,
-uploads...) stays in Python.
+answer for the same input. Uploaded files are judged there too, piece by piece (Scan). Everything else
+(hooks, request context, the response checks, IDOR...) stays in Python.
 
 The library is wiqa/_native/wiqa_engine.dll, libwiqa_engine.so or libwiqa_engine.dylib, shipped inside
 the wheel for each platform, or the file named by WIQA_ENGINE_LIB. To build it yourself, run
@@ -49,6 +49,13 @@ def _load() -> ctypes.CDLL:
     lib.wiqa_call_native.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32,
                                      ctypes.POINTER(ctypes.c_uint32)]
     lib.wiqa_call_native.restype = ctypes.c_void_p
+    lib.wiqa_scan_new.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+    lib.wiqa_scan_new.restype = ctypes.c_void_p
+    lib.wiqa_scan_step.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32,
+                                   ctypes.POINTER(ctypes.c_uint32)]
+    lib.wiqa_scan_step.restype = ctypes.c_void_p
+    lib.wiqa_scan_free.argtypes = [ctypes.c_void_p]
+    lib.wiqa_scan_free.restype = None
     return lib
 
 
@@ -60,13 +67,17 @@ _free = _lib.wiqa_free
 _pack = struct.Struct("<I").pack
 
 
+def _encode(args: Iterable[object]) -> bytes:
+    return b"".join(_pack(len(e)) + e for e in (str(a).encode("utf-8", "replace") for a in args))
+
+
 def call(op: int, args: Iterable[object]) -> str:
     """One engine call: one trip into Rust, a second one only to free a non-empty answer.
 
     The engine is pure and each call owns its buffers, so threads need no lock. Most calls find
     nothing and answer with an empty result, which owns no memory and is not freed.
     """
-    payload = b"".join(_pack(len(e)) + e for e in (str(a).encode("utf-8", "replace") for a in args))
+    payload = _encode(args)
     out_len = ctypes.c_uint32(0)
     out = _native(op, payload, len(payload), ctypes.byref(out_len))
     size = out_len.value
@@ -76,6 +87,59 @@ def call(op: int, args: Iterable[object]) -> str:
         return ctypes.string_at(out, size).decode("utf-8", "replace")
     finally:
         _free(out, size)
+
+
+class Scan:
+    """An upload judged while it arrives: Scan("file", field, name, type) or Scan("multipart", boundary).
+
+    push(piece) and finish() return what the piece revealed: ("finding", field, detail), ("field", name,
+    value), ("file", field, name) or ("overflow", "", ""). One thread at a time.
+    """
+
+    PIECE = 1 << 20
+
+    def __init__(self, *args: str) -> None:
+        payload = _encode(args)
+        self._scan = _lib.wiqa_scan_new(payload, len(payload))
+
+    def _step(self, piece: bytes, last: bool) -> list[tuple[str, str, str]]:
+        if not self._scan:
+            return []
+        out_len = ctypes.c_uint32(0)
+        out = _lib.wiqa_scan_step(self._scan, piece, len(piece), int(last), ctypes.byref(out_len))
+        size = out_len.value
+        if not size:
+            return []
+        answer = ctypes.string_at(out, size)
+        _free(out, size)
+        parts, at = [], 0
+        while at < size:
+            end = at + 4 + int.from_bytes(answer[at:at + 4], "little")
+            parts.append(answer[at + 4:end].decode("utf-8", "replace"))
+            at = end
+        return list(zip(parts[::3], parts[1::3], parts[2::3]))
+
+    def push(self, piece: bytes) -> list[tuple[str, str, str]]:
+        if len(piece) <= self.PIECE:
+            return self._step(bytes(piece), False)
+        events: list[tuple[str, str, str]] = []
+        for at in range(0, len(piece), self.PIECE):
+            events += self._step(bytes(piece[at:at + self.PIECE]), False)
+        return events
+
+    def finish(self) -> list[tuple[str, str, str]]:
+        events = self._step(b"", True)
+        self.close()
+        return events
+
+    def close(self) -> None:
+        scan, self._scan = self._scan, None
+        if scan:
+            _lib.wiqa_scan_free(scan)
+
+    def __del__(self) -> None:
+        if getattr(self, "_scan", None):
+            self.close()
 
 
 def _result(line: str) -> Result:

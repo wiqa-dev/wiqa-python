@@ -81,6 +81,18 @@ class RequestInputs:
         if self.notice is not None:
             self.notice(finding)
 
+    def add_form(self, pairs: list[tuple[str, str]]) -> None:
+        """Text fields that arrived after the app started (a form too big to read first)."""
+        late = collect([], None, pairs, "", [])
+        known = set(self.strings)
+        self.strings.extend(v for v in late.strings if v not in known)
+        self.id_values |= late.id_values
+        self.operator_values.extend(late.operator_values)
+        self.secrets.extend(late.secrets)
+        self.mass_pairs = [*self.mass_pairs, *pairs]
+        self.overflow = self.overflow or late.overflow
+        self.cache.clear()
+
     def derived(self, key: str, build: Callable[[list[str]], Any]) -> Any:
         if key not in self.cache:
             self.cache[key] = build(self.strings)

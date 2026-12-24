@@ -25,7 +25,7 @@ from urllib.parse import parse_qsl
 from . import context
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, Engine
 from .detect import Finding
-from .upload_guard import DEFAULT_MAX_UPLOAD, Upload, parse_multipart
+from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
 from .response_guard import is_https, is_login_attempt, login_account
 
 __all__ = ["WiqaWSGIMiddleware"]
@@ -93,15 +93,14 @@ class WiqaWSGIMiddleware:
             engine.record_attack(ip, path, ref)
             return _respond(start_response, *engine.blocked_response(cross, ref))
 
-        body, form_pairs, uploads, too_large = _buffer_body(environ, engine.max_body, engine.max_upload)
-        form_pairs = form_pairs + [(f"{u.field}.filename", u.filename) for u in uploads]
+        body, form_pairs, form, too_large = _buffer_body(environ, engine.max_body, engine.max_upload)
         login_attempt = is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
         locked = engine.login_locked_seconds(ip, path, login_attempt, account)
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
-        findings = engine.scan_request(query_pairs, body, form_pairs) + engine.scan_uploads(uploads)
+        findings = engine.scan_request(query_pairs, body, form_pairs) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         for finding in findings:
@@ -127,6 +126,8 @@ class WiqaWSGIMiddleware:
                 engine.record_attack(ip, path, ref)
                 return _respond(start_response, *engine.blocked_response(oversized, ref))
             token = context.activate(inputs)
+            if form is not None:
+                form.inputs = inputs
 
         held = _HeldResponse(start_response)
         status = 0
@@ -230,41 +231,81 @@ def _text(value: str) -> str:
 
 
 def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
-                 ) -> tuple[Any, list[tuple[str, str]], list[Upload], bool]:
+                 ) -> tuple[Any, list[tuple[str, str]], FormScan | None, bool]:
     """Read the body once and put it back as a fresh stream for the app.
 
-    Returns (body, form_pairs, uploads, too_large), like the ASGI middleware: body is the parsed JSON or
-    the text of any other body. A JSON or form body over max_body is not judged and too_large is True.
+    Returns (body, form_pairs, form, too_large), like the ASGI middleware: body is the parsed JSON or the
+    text of any other body. A JSON or form body over max_body is not judged and too_large is True. A
+    multipart body over max_upload is judged piece by piece as the app reads it.
     """
     content_type = environ.get("CONTENT_TYPE", "").lower()
     is_json = "json" in content_type
     is_form = "application/x-www-form-urlencoded" in content_type
     is_multipart = "multipart/form-data" in content_type
     limit = max_upload if is_multipart else max_body
+    form = FormScan.start(environ.get("CONTENT_TYPE", "")) if is_multipart else None
     try:
         length = int(environ.get("CONTENT_LENGTH") or 0)
     except ValueError:
         length = 0
     stream = environ.get("wsgi.input")
     if stream is None:
-        return None, [], [], False
+        return None, [], None, False
     if length <= 0:
         if not environ.get("wsgi.input_terminated"):
-            return None, [], [], False  # no length and no end marker: reading could block
+            return None, [], None, False  # no length and no end marker: reading could block
         raw = stream.read(limit + 1)  # chunked body, the server marks its end
         if len(raw) > limit:
-            environ["wsgi.input"] = _Rejoined(raw, stream)
-            return None, [], [], is_json or is_form
+            rest = _Rejoined(raw, stream)
+            environ["wsgi.input"] = _Judged(rest, form, None) if form is not None else rest
+            return None, [], form, is_json or is_form
     elif length > limit:
-        return None, [], [], is_json or is_form
+        if form is not None:
+            environ["wsgi.input"] = _Judged(stream, form, length)
+        return None, [], form, is_json or is_form
     else:
         raw = stream.read(length)
     environ["wsgi.input"] = io.BytesIO(raw)
     environ["CONTENT_LENGTH"] = str(len(raw))
+    if form is not None:
+        form.feed(raw, last=True)
+        return None, form.fields, form, False
     from .middleware import _parse  # local: one parser for both middlewares
 
-    body, fields, uploads = _parse(raw, environ.get("CONTENT_TYPE", "").encode("latin-1"), is_json, is_form, is_multipart)
-    return body, fields, uploads, False
+    return *_parse(raw, is_json, is_form), None, False
+
+
+class _Judged(io.RawIOBase):
+    """A multipart body too big to hold: every piece is judged before the app gets it."""
+
+    def __init__(self, stream: Any, form: FormScan, length: int | None) -> None:
+        self._stream, self._form, self._left = stream, form, length
+
+    def readable(self) -> bool:
+        return True
+
+    def _pass(self, piece: bytes) -> bytes:
+        if self._left is not None:
+            self._left -= len(piece)
+        self._form.feed(piece, last=not piece or self._left == 0)
+        return piece
+
+    def _size(self, size: int | None) -> int:
+        wanted = -1 if size is None else size
+        if self._left is None:
+            return wanted
+        return self._left if wanted < 0 else min(wanted, self._left)  # reading past the end could block
+
+    def read(self, size: int | None = -1) -> bytes:  # type: ignore[override]
+        return self._pass(self._stream.read(self._size(size))) if size != 0 else b""
+
+    def readline(self, size: int | None = -1) -> bytes:  # type: ignore[override]
+        return self._pass(self._stream.readline(self._size(size))) if size != 0 else b""
+
+    def readinto(self, buffer: Any) -> int:  # type: ignore[override]
+        piece = self.read(len(buffer))
+        buffer[:len(piece)] = piece
+        return len(piece)
 
 
 class _Rejoined(io.RawIOBase):
