@@ -8,13 +8,15 @@ one number or one word. Everything else is flagged.
 
 Consequences:
   * Apps that use bound parameters (the default in SQLAlchemy) never put user text in the SQL string,
-    so they can never get a finding, whatever the user typed: Arabic, O'Brien, SQL keywords.
+    so the user cannot change it. Text that happens to be in the statement too (a lone quote, "select") is not a
+    finding once the same statement has passed in another request.
   * Apps that build SQL with f-strings get a finding only when the user's text breaks out of the
     place it was put in, which is exactly what an injection is.
 """
 from __future__ import annotations
 
 import re
+import threading
 from typing import Any, NamedTuple
 
 from . import _engine, context, idor, mass, sql_owner, stored
@@ -49,16 +51,35 @@ def tokenize(sql: str, dialect: str = "") -> list[Token]:
     return [Token(m.lastgroup or "op", m.start(), m.end()) for m in pattern.finditer(sql)]
 
 
+_MAX_KNOWN = 2000
+_MAX_KNOWN_LENGTH = 10_000
+_known: dict[str, None] = {}  # statements that passed: the app writes this very text without the user's help
+_known_lock = threading.Lock()
+
+
+def _remember(key: str, inputs: context.RequestInputs) -> None:
+    if len(key) > _MAX_KNOWN_LENGTH or inputs.overflow or key in _known:
+        return
+    with _known_lock:
+        _known[key] = None
+        if len(_known) > _MAX_KNOWN:
+            del _known[next(iter(_known))]
+
+
 @context.harmless(list)
 def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Finding]:
     """Judged by the Rust engine (the same one wiqa-node uses): user text that changes the statement,
     or text read back from the database earlier in this request that does (second-order injection).
     The whole statement is judged, however long: a cap would let a padded value slip through."""
-    result = _engine.check_sql(sql, inputs.strings, dialect)
-    if result:
-        return [Finding(*result)]
-    second = stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect)))
-    return [second] if second else []
+    finding = _as_finding(_engine.check_sql(sql, inputs.strings, dialect)) or stored.second_order(
+        inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect)))
+    # a user who types ' or "select" shares those with most statements. The same text already passed in a request
+    # without them, so they did not write it.
+    key = f"{dialect} {sql}"
+    if finding is None:
+        _remember(key, inputs)
+        return []
+    return [] if key in _known else [finding]
 
 
 def _as_finding(result: _engine.Result) -> Finding | None:

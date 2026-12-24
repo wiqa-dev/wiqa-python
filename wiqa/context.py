@@ -41,6 +41,35 @@ class WiqaBlocked(Exception):
         self.finding = finding
 
 
+def _changed(method: Callable[..., Any]) -> Callable[..., Any]:
+    def change(self: _Strings, *args: Any, **kwargs: Any) -> Any:
+        self._known = None
+        return method(self, *args, **kwargs)
+    return change
+
+
+class _Strings(list[str]):
+    """An appendable input list whose membership index follows app edits too."""
+
+    def __init__(self, values: Iterable[str]) -> None:
+        super().__init__(values)
+        self._known: set[str] | None = None
+
+    def known(self) -> set[str]:
+        if self._known is None:
+            self._known = set(self)
+        return self._known
+
+    def append(self, value: str) -> None:
+        super().append(value)
+        if self._known is not None:
+            self._known.add(value)
+
+    for _method in ('__setitem__', '__delitem__', 'insert', 'pop', 'remove', 'clear', 'extend',
+                    '__iadd__', '__imul__', 'sort', 'reverse'):
+        locals()[_method] = _changed(getattr(list, _method))
+
+
 @dataclass
 class RequestInputs:
     strings: list[str] = field(default_factory=list)
@@ -92,12 +121,16 @@ class RequestInputs:
     def add_form(self, pairs: list[tuple[str, str]]) -> None:
         """Text fields that arrived after the app started (a form too big to read first)."""
         late = collect([], None, pairs, "", [])
-        known = set(self.strings)
-        self.strings.extend(v for v in late.strings if v not in known)
+        if not isinstance(self.strings, _Strings):
+            self.strings = _Strings(self.strings)
+        known = self.strings.known()
+        for value in late.strings:
+            if value not in known:
+                self.strings.append(value)
         self.id_values |= late.id_values
         self.operator_values.extend(late.operator_values)
         self.secrets.extend(late.secrets)
-        self.mass_pairs = [*self.mass_pairs, *pairs]
+        self.mass_pairs.extend(pairs)
         self.overflow = self.overflow or late.overflow
         self.cache.clear()
 
@@ -217,6 +250,9 @@ def collect(
         if trimmed[:1] in ("{", "[") and depth < 4:
             try:
                 parsed = json.loads(trimmed)
+            except RecursionError:
+                inputs.overflow = "too-deep"
+                return
             except ValueError:
                 return
             _walk(parsed, add, inputs, depth + 1)
