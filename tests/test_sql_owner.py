@@ -242,3 +242,32 @@ def test_the_owner_column_of_another_table_is_no_check(sql):
     db.execute("create table favorites (order_id int, owner_id text)")
     assert as_ali({"id": 2}, lambda: db.execute(sql, ("ali", 2)).fetchall()) == "idor"
     assert len(as_ali({"id": 1}, lambda: db.execute(sql, ("ali", 1)).fetchall())) == 1
+
+
+def test_owned_by_without_set_user_says_so_once(caplog):
+    db = database()
+
+    def anonymous():
+        token = context.activate(context.collect([], {"id": 2}, [], "/", []))
+        try:
+            db.execute("select * from orders where id = ?", (2,)).fetchall()
+            db.execute("select 1").fetchall()
+        finally:
+            context.deactivate(token)
+
+    def said():
+        return sum("set_user" in record.getMessage() for record in caplog.records)
+
+    with caplog.at_level(logging.WARNING, logger="wiqa"):
+        for _ in range(99):
+            anonymous()
+        assert said() == 0
+        for _ in range(20):
+            anonymous()
+        assert said() == 1
+        clear_rules()
+        owned_by("orders", "owner_id", sql=True)
+        as_ali({}, lambda: 0)
+        for _ in range(150):
+            anonymous()
+        assert said() == 1  # an app that calls set_user is not told

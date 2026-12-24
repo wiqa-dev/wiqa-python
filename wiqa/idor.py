@@ -20,6 +20,7 @@ read whose projection leaves the owner out gets the same lookup.
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
@@ -34,7 +35,7 @@ MONGO_WRITE_ONE = ("update_one", "replace_one", "delete_one",
 MONGO_READ_ONE = ("find_one",)
 MONGO_READ_MANY = ("find",)
 MONGO_MANY = ("find", "update_many", "delete_many", "aggregate")
-RECORD_KEYS = ("_id", "id", "uuid", "pk")
+RECORD_KEYS = ("_id", "id", "uuid", "pk", "rowid")
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ def owned_by(target: Any, field: str = "owner_id", shared_if: Callable[[Any], bo
     shared_if: optional record -> bool; True means everyone may open it (a public project, a listing).
     monitor: only log this rule's findings, even in block mode. Start new rules this way for a week.
     """
+    _seen.declared = True
     rule = Rule(field, shared_if, monitor)
     if isinstance(target, str):
         if sql:
@@ -88,6 +90,7 @@ def set_user(user_id: Any, *, also: Iterable[Any] = (), admin: bool = False) -> 
     inputs = context.current()
     if inputs is None or user_id is None:
         return
+    _seen.user = True
     inputs.user_set = True
     inputs.admin = admin
     inputs.owners = frozenset(str(v) for v in (user_id, *also) if v is not None)
@@ -97,12 +100,37 @@ def clear_rules() -> None:
     """Forget the rules on collections and tables (tests)."""
     _collection_rules.clear()
     table_rules.clear()
+    _seen.__init__()
 
 
 # ---------- the decision ----------
 
+class _Seen:
+    """owned_by without set_user protects nothing, and nothing else would show it."""
+
+    def __init__(self) -> None:
+        self.declared = self.user = False
+        self.without = 0
+
+
+_seen = _Seen()
+_ENOUGH_REQUESTS = 100
+
+
 def checked(inputs: context.RequestInputs | None) -> bool:
-    return inputs is not None and inputs.user_set and not inputs.admin
+    if inputs is None:
+        return False
+    if inputs.user_set:
+        return not inputs.admin
+    if _seen.declared and not _seen.user and not inputs.no_user:
+        inputs.no_user = True
+        _seen.without += 1
+        if _seen.without == _ENOUGH_REQUESTS:
+            logging.getLogger("wiqa").warning(
+                "wiqa: owned_by is set, but %d requests used the database and none of them called wiqa.set_user(id), "
+                "so no record has been checked. Call it where the app signs the user in (if these visitors had no account, "
+                "all is well).", _ENOUGH_REQUESTS)
+    return False
 
 
 def check_record(rule: Rule, owner: Any, record: Any, named: bool,

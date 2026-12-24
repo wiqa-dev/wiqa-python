@@ -139,6 +139,11 @@ class WiqaWSGIMiddleware:
                 if held.sent:
                     raise
                 return _respond(start_response, *engine.blocked_response(blocked.finding, ref))
+            except Exception:  # the refusal came up inside another error
+                if inputs is None or inputs.blocked is None or held.sent:
+                    raise
+                engine.logger.debug("wiqa: a refused request ended in this error", exc_info=True)
+                return _respond(start_response, *engine.blocked_response(inputs.blocked, ref))
             if inputs is not None and inputs.blocked is not None and not held.sent:
                 _close(result)  # drop the app's own (usually 500) answer
                 return _respond(start_response, *engine.blocked_response(inputs.blocked, ref))
