@@ -192,8 +192,13 @@ def _httpcore_reuse() -> list[str]:
 
     def judge(connection: Any) -> None:
         stream = getattr(getattr(connection, "_connection", None), "_network_stream", None)
-        if stream is not None:
-            _reused(connection._origin.host, stream.get_extra_info("server_addr"))
+        if stream is None or context.current() is None:
+            return
+        try:
+            peer = stream.get_extra_info("server_addr")
+        except Exception:  # closed meanwhile: httpcore sees it and opens a new one
+            return
+        _reused(connection._origin.host, peer)
     original, original_async = HTTPConnection.handle_request, AsyncHTTPConnection.handle_async_request
 
     def handle_request(self: Any, request: Any) -> Any:
@@ -220,7 +225,7 @@ def _aiohttp_reuse() -> list[str]:
 
     async def send(self: Any, conn: Any, *args: Any, **kwargs: Any) -> Any:
         if conn.transport is not None and not self.proxy:
-            _reused(self.url.host, conn.transport.get_extra_info("peername"))
+            _reused(self.url.raw_host, conn.transport.get_extra_info("peername"))
         return await original(self, conn, *args, **kwargs)
     ClientRequest.send = context.like(send, original)  # type: ignore[method-assign]
     return ["aiohttp open connections"]

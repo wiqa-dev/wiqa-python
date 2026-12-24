@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 ATTACK = "x' OR '1'='1"
 OPERATOR = {"$ne": ""}
 MYSQL = {"host": "127.0.0.1", "user": "root", "password": "wiqa", "port": 3306}
-PG = {"host": "127.0.0.1", "user": "wiqa", "password": "wiqa", "port": 5432, "dbname": "agent_py_psycopg"}
+PG = {"host": "127.0.0.1", "user": "wiqa", "password": "wiqa", "port": 5432, "dbname": "wiqa"}
 ROWS = [("ali", 10), ("mona", 20)]
 answers = []
 

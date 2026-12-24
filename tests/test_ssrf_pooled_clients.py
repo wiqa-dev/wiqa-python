@@ -157,3 +157,44 @@ def test_a_host_given_as_bytes_is_judged():
     inputs = _inputs("127.0.0.1")
     assert ssrf_guard.check(b"127.0.0.1", _internal("127.0.0.1", 80), inputs)
     assert ssrf_guard.check(b"shop.example", _internal("shop.example", 80), inputs) == []
+
+
+def test_a_connection_closed_meanwhile_is_left_to_httpcore():
+    httpcore = pytest.importorskip("httpcore")
+    ssrf_guard.install()
+
+    class Closed:
+        def get_extra_info(self, name):
+            raise OSError("not a socket")
+
+    connection = httpcore.HTTPConnection(httpcore.Origin(b"http", b"127.0.0.1", 80))
+    connection._connection = type("Open", (), {"_network_stream": Closed(), "handle_request": lambda self, request: "sent"})()
+    connection.can_handle_request = lambda origin: True
+    request = httpcore.Request("GET", "http://127.0.0.1/")
+    assert _during("127.0.0.1", lambda: connection.handle_request(request)) == "sent"
+
+
+def test_aiohttp_open_connection_to_an_international_name(port):
+    aiohttp = pytest.importorskip("aiohttp")
+    name = "xn--mgbh0fb.example"
+
+    class Here(aiohttp.abc.AbstractResolver):
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            return [{"hostname": host, "host": "127.0.0.1", "port": port, "family": socket.AF_INET, "proto": 0, "flags": 0}]
+
+        async def close(self):
+            pass
+
+    async def work():
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=Here())) as client:
+            async def ask():
+                async with client.get(f"http://{name}:{port}/") as response:
+                    assert await response.read() == b"ok"
+            await ask()
+            token = context.activate(_inputs(f"http://{name}/"))
+            try:
+                with pytest.raises(context.WiqaBlocked):
+                    await ask()
+            finally:
+                context.deactivate(token)
+    asyncio.run(work())
