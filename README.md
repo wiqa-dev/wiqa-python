@@ -47,7 +47,7 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 
 A finding at step 2 is confirmed: the attack reached your database, a shell command, a file path or an outbound connection. Parameterized SQL and app-written operators never trigger it, whatever the user typed.
 
-**False-positive test:** 84,344 real Arabic texts (Tatoeba in Modern Standard, Egyptian and Moroccan Arabic, 1,040 Arabic Wikipedia articles, 11,967 Arabic names from Wikidata) went through every check. **0 were flagged.** About 0.2 ms per text for the 30 or so checks run on each one. Reproduce it with `python -m bench.arabic_false_positives`.
+**False-positive test:** 84,344 real Arabic texts (Tatoeba in Modern Standard, Egyptian and Moroccan Arabic, 1,040 Arabic Wikipedia articles, 11,967 Arabic names from Wikidata) went through every check. **0 were flagged.** About 0.3 ms per text for the 30 or so checks run on each one. Reproduce it with `python -m bench.arabic_false_positives`.
 
 ## Install and use
 
@@ -217,7 +217,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 452 tests
+.venv/bin/python -m pytest -q            # 570 tests
 ```
 
 ## What it does not do (yet)
