@@ -64,6 +64,10 @@ async def judge(run, mark="%s"):
     assert await ali({"id": 2}, f"SELECT total FROM orders WHERE id = {mark}", 2) == "idor"
     assert await ali({"id": 2}, f"UPDATE orders SET total = 0 WHERE id = {mark}", 2) == "idor"
     assert await ali({"id": 2}, f"DELETE FROM orders WHERE id = {mark}", 2) == "idor"
+    for where, value in ((f"id = {mark} OR total = 999", 2), (f"CAST(id AS CHAR(20)) = {mark}", "2"), (f"id BETWEEN 2 AND {mark}", 2)):
+        assert await ali({"id": 2}, f"DELETE FROM orders WHERE {where}", value) == "idor", where
+        own = {2: 1, "2": "1"}[value]
+        await ali({"id": 1}, f"SELECT total FROM orders WHERE {where.replace('2 AND', '1 AND')}", own)
     assert await total() == 60
     assert [tuple(r) for r in await ali({"id": 1}, f"SELECT total FROM orders WHERE id = {mark}", 1)] == [(10,)]
     await ali({"id": 3}, f"UPDATE orders SET total = 31 WHERE id = {mark}", 3)

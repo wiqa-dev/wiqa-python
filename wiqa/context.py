@@ -20,6 +20,7 @@ from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote
 
+from .allow import UNREAD, spares
 from .detect import Finding
 
 # Every value the user sent is kept whole: a cap that dropped values or cut them short would let an attacker
@@ -118,8 +119,12 @@ class RequestInputs(_Extensions):
     # what the owner declared as wanted: (host, port) users may name, and fields that hold HTML
     internal_hosts: frozenset[tuple[str, int]] = frozenset()
     allows: Callable[[Finding], bool] = lambda finding: False
+    # part of the request could not be read, so nobody knows what else the user sent
+    unread: bool = False
+    # names of the checks that only log on this path (paths)
+    eased: frozenset[str] = frozenset()
     # (table, id) of records already found to be this user's
-    judged: set[tuple[str, str]] = field(default_factory=set)
+    judged: set[tuple[str, ...]] = field(default_factory=set)
 
     def note(self, finding: Finding) -> None:
         if self.notice is not None:
@@ -148,8 +153,28 @@ class RequestInputs(_Extensions):
             self.cache[key] = build(self.strings)
         return self.cache[key]
 
+    def first_of(self, *checks: Callable[[], Finding | None]) -> tuple[Finding | None, bool]:
+        """The first finding of these checks that this path is not spared, and whether none found anything: one that
+        only logs here must not hide the next."""
+        clean = True
+        for check in checks:
+            finding = check()
+            if finding is None:
+                continue
+            clean = False
+            if not spares(self.eased, finding):
+                return finding, False
+            self.handle(finding)
+        return None, clean
+
     def handle(self, finding: Finding) -> None:
         """Report a database-level finding once per request; raise in block mode."""
+        if finding.detail in UNREAD or finding.kind == "oversized-input":
+            self.unread = True
+        if spares(self.eased, finding):
+            if self.warn is not None:
+                self.warn(finding)
+            return
         key = (finding.kind, finding.location, finding.detail)
         if key not in self.seen:
             self.seen.add(key)

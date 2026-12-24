@@ -175,14 +175,19 @@ def check_template(source: str, users: Iterable[str], syntax: str) -> Result:
     return _result(call(OP_TEMPLATE, [source, syntax, *hits])) if hits else None
 
 
-def records_of(sql: str, dialect: str, table: str) -> list[tuple[str, list[str], str, list[tuple[str, list[str]]]]]:
+def records_of(sql: str, dialect: str, table: str) -> list[tuple[str, list[str], str, list[tuple[str, str, bool, list[str]]]]]:
     """The records a statement names in one table (wiqa-engine/src/record.rs), one per place the table stands:
-    (table as written, columns the WHERE mentions, what a SELECT reads, [(column, values)])."""
+    (table as written, columns the WHERE mentions, what a SELECT reads, [(column, the type it is cast to, in an arm of an OR,
+    values)])."""
     found = []
     for one in filter(None, call(OP_RECORD, [sql, dialect, table]).split("\x1e")):
         _verb, written, mentioned, selected, *conditions = one.split("\n")
-        named = [line.split("\t") for line in conditions]
-        found.append((written, mentioned.split(","), selected, [(column, values) for column, *values in named]))
+        named = []
+        for line in conditions:
+            read, *values = line.split("\t")
+            column, cast, either = (read.split("\x1f") + ["", ""])[:3]
+            named.append((column, cast, bool(either), values))
+        found.append((written, mentioned.split(","), selected, named))
     return found
 
 

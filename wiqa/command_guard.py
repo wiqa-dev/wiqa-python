@@ -135,11 +135,10 @@ def check_shell(command: str, inputs: context.RequestInputs, windows: bool | Non
     """Judged by the Rust engine: user text that the shell would split, chain or expand, or an option;
     or text read back from the database in this request that does (second-order injection)."""
     windows = os.name == "nt" if windows is None else windows
-    result = _engine.check_shell(command, _shell_candidates(inputs, windows), windows)
-    if result:
-        return [Finding(*result)]
-    second = stored.second_order(inputs, lambda values: _found(_engine.check_shell(command, values, windows)))
-    return [second] if second else []
+    finding, _ = inputs.first_of(
+        lambda: _found(_engine.check_shell(command, _shell_candidates(inputs, windows), windows)),
+        lambda: stored.second_order(inputs, lambda values: _found(_engine.check_shell(command, values, windows))))
+    return [finding] if finding else []
 
 
 def _found(result: _engine.Result) -> Finding | None:

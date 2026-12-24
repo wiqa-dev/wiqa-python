@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
 from . import context
+from .allow import UNREAD
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, RequestState, Engine
 from .detect import Finding
 from .middleware import QueryPairs
@@ -66,21 +67,22 @@ class WiqaWSGIMiddleware:
         mass_assignment: str = "log",
         internal_hosts: Iterable[str] | None = None,
         html_fields: Mapping[str, Iterable[str]] | None = None,
+        paths: Mapping[str, str | Iterable[str]] | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
                              max_upload, cross_site, trusted_origins, events_file, bans_file,
-                             redirect_hosts, mass_assignment, internal_hosts, html_fields)
+                             redirect_hosts, mass_assignment, internal_hosts, html_fields, paths)
 
     @property
     def mode(self) -> str:
         return self.engine.mode
 
     def __call__(self, environ: Environ, start_response: StartResponse) -> Iterable[bytes]:
-        engine = self.engine
         path = _text(environ.get("PATH_INFO", ""))
+        engine = self.engine.at(path)
         headers = _headers(environ)
         peer = environ.get("REMOTE_ADDR")
         engine.check_proxy_setup(headers, peer)
@@ -110,6 +112,7 @@ class WiqaWSGIMiddleware:
         findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
+        findings = engine.refused(findings, path, ip, ref)
         for finding in findings:
             engine.report(finding, path, ip, ref)
         if findings and engine.mode == "block":
@@ -129,6 +132,7 @@ class WiqaWSGIMiddleware:
             token = context.activate(inputs)
             if form is not None:
                 form.inputs = inputs
+                inputs.unread = any(f.detail in UNREAD or f.kind == "oversized-input" for f in form.findings)
 
         held = _HeldResponse(start_response)
         status = 0
@@ -409,10 +413,16 @@ def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_
     stream = environ.get("wsgi.input")
     if stream is None:
         return None, [], None, False
+    # a chunked body whose end the server does not mark, or one over the limit, reaches the app without being judged
+    unread = form is None and (is_multipart or length > limit or (length <= 0 and "HTTP_TRANSFER_ENCODING" in environ))
+    if state is not None:
+        state.unread = unread
     if length <= 0:
         if not environ.get("wsgi.input_terminated"):
             return None, [], None, False  # no length and no end marker: reading could block
         raw = stream.read(limit + 1)  # chunked body, the server marks its end
+        if state is not None:
+            state.unread = form is None and (is_multipart or len(raw) > limit)
         if len(raw) > limit:
             rest = _Rejoined(raw, stream)
             environ["wsgi.input"] = _Judged(rest, form, None) if form is not None else rest

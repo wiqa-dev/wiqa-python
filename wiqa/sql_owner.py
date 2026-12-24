@@ -54,7 +54,7 @@ class Question:
     rule: idor.TableRule
     table: str
     text: str
-    values: list[Any]
+    keys: list[tuple[str, ...]]  # what is asked about, remembered once it is the user's
     params: Any
     inputs: context.RequestInputs = field(repr=False)
 
@@ -65,7 +65,7 @@ class Question:
             owner = row.get("wiqa_owner", row.get(rule.field))
             record = _Row(row) if rule.shared_if else row
             idor.emit(rule, idor.check_record(rule, owner, record, True, self.inputs, rule.location), self.inputs)
-        self.inputs.judged.update((self.table, str(v)) for v in self.values)
+        self.inputs.judged.update(self.keys)
 
     def failed(self, error: Exception) -> None:
         """A database that says the column does not exist turns the rule off (asking again would only break the
@@ -76,7 +76,7 @@ class Question:
             _broken.add(self.rule)
             log("wiqa: %s has no column %s (%s), so owned_by(%r, %r) is off for SQL",
                 self.table, self.rule.field, error, self.table, self.rule.field)
-        elif self.inputs.mode == "block" and not self.rule.monitor:
+        elif self.inputs.mode == "block" and not self.rule.monitor and "idor" not in self.inputs.eased:
             raise error
         else:
             log("wiqa: the owner of %s could not be read (%s), so this statement ran unchecked", self.table, error)
@@ -105,33 +105,44 @@ def _question(inputs: Any, rule: Any, table: str, record: tuple, params: Any, st
     written, mentioned, selected, conditions = record
     owner = rule.field.lower()
     if owner in mentioned:
-        asked = [_value(v, params) for column, values in conditions if _plain(column) == owner for v in values]
+        asked = [_value(v.partition("\x1f")[0], params) for column, _, either, values in conditions
+                 if not either and _plain(column) == owner for v in values]
         if asked and not any(str(v) in inputs.owners for v in asked) and idor.is_named(asked, inputs):
             idor.emit(rule, [Finding("idor", rule.location, "other-owner-filter")], inputs)
         return None
     if rule.model and owner in selected.lower():
         return None  # the model's own load event judges the objects it loads
     keys = {*idor.RECORD_KEYS, (rule.key or "").lower(), f"{table}_id", f"{table.removesuffix('s')}_id"}
-    named = next(((column, values) for column, values in conditions if _plain(column) in keys), None)
-    if named is None:
-        return None
-    column, tokens = named
-    values: list[Any] = []
-    for token in tokens:
-        value = _value(token, params)
-        values.extend(value if isinstance(value, (list, tuple, set)) else [value])  # id = ANY(list)
-    values = [v for v in values if idor.is_named([v], inputs) and (table, str(v)) not in inputs.judged]
+    naming = [c for c in conditions if _plain(c[0]) in keys]
+    # a condition every row must meet says it all; without one, each arm of an OR brings its own record
+    ways = [c for c in naming if not c[2]][:1] or naming
+    asked: dict[str, list[tuple[Any, str, tuple[str, ...]]]] = {}  # the column as it is compared -> what it is compared to
+    for column, cast, _, tokens in ways:
+        read = f"CAST({column} AS {cast})" if cast else column
+        for token in tokens:
+            plain, _, kind = token.partition("\x1f")  # the type of a CAST around it follows
+            value = _value(plain, params)
+            for one in value if isinstance(value, (list, tuple, set)) else [value]:  # id = ANY(list)
+                key = (table, read, kind, type(one).__name__, str(one))
+                if idor.is_named([one], inputs) and key not in inputs.judged:
+                    asked.setdefault(read, []).append((one, kind, key))
+    named = [one for some in asked.values() for one in some]
+    values = [value for value, _, _ in named]
     if not values:
         return None
     # servers take tens of thousands of parameters at most: whole numbers in a long list are written out
     inline = len(values) > MANY and all(type(v) is int for v in values)
-    marks = {"$": [f"${i + 1}" for i in range(len(values))], ":": [f":w{i}" for i in range(len(values))]}
-    wanted = "*" if rule.shared_if else f"{_quoted(rule.field, column)} AS wiqa_owner"
-    text = f"{MARK}SELECT {wanted} FROM {written} WHERE {column} IN ({', '.join(map(str, values) if inline else marks.get(style, [style] * len(values)))})"
+    marks = list(map(str, values)) if inline else [{"$": f"${i + 1}", ":": f":w{i}"}.get(style, style) for i in range(len(values))]
+    left = iter(marks)
+    where = " OR ".join(
+        f"{read} IN ({', '.join(f'CAST({next(left)} AS {kind})' if kind else next(left) for _, kind, _ in some)})"
+        for read, some in asked.items())
+    wanted = "*" if rule.shared_if else f"{_quoted(rule.field, ways[0][0])} AS wiqa_owner"
+    text = f"{MARK}SELECT {wanted} FROM {written} WHERE {where}"
     bound = {f"w{i}": v for i, v in enumerate(values)} if style == ":" else values
     if inline:
         bound = type(bound)()
-    return Question(rule, table, text, values, bound, inputs)
+    return Question(rule, table, text, [key for _, _, key in named], bound, inputs)
 
 
 def _dicts(cursor: Any, rows: Iterable[Any]) -> list[dict]:
