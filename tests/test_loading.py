@@ -195,7 +195,7 @@ def shown():
         env.get_template("broken.html").render(fail=lambda: 1 / 0)
     except ZeroDivisionError:
         text = traceback.format_exc()
-        return "broken.html" in text and "unsafe_guard" not in text
+        return 'File "<template>", line 2' in text and "unsafe_guard" not in text
 
 
 before = shown()
@@ -205,8 +205,6 @@ print(json.dumps([before, shown()]))
 '''
 
 
-@pytest.mark.xfail(strict=True, reason="builtins.exec is a Python function now: its frame is in every traceback, and Jinja "
-                   "(which takes the first frame under its own) loses the template's line. Needs another way to see exec.")
 def test_a_template_error_still_names_the_template_and_no_frame_of_wiqa():
     assert json.loads(python("-c", EXEC_FRAME)) == [True, True]
 
@@ -226,8 +224,6 @@ def test_a_function_kept_in_a_table_is_still_the_one_the_module_names():
     assert json.loads(python("-c", IDENTITY)) == [True, True, True]
 
 
-@pytest.mark.xfail(strict=True, reason="a name read back as a whole quoted identifier (what regtype::text prints, psycopg's "
-                   "TypeInfo.fetch) and put in as one is refused as second-order injection in block mode: the engine's call")
 def test_a_stored_quoted_identifier_used_as_one_is_not_second_order_injection():
     code = textwrap.dedent("""
         import json, sqlite3, wiqa
@@ -246,3 +242,8 @@ def test_a_stored_quoted_identifier_used_as_one_is_not_second_order_injection():
             print(json.dumps(blocked.finding.kind))
     """)
     assert json.loads(python("-c", code)) == [[1]]
+
+
+def test_eval_and_exec_take_their_namespaces_by_name_as_python_3_13_allows():
+    code = "import wiqa; wiqa.install_guards(); print(eval('a', globals={'a': 5}))"
+    assert python("-c", code).strip() == "5"

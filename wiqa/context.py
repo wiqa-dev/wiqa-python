@@ -213,6 +213,7 @@ def like(wrapper: Callable[..., Any], original: Any, home: str | None = None) ->
 
 
 _swaps: list[tuple[Any, Any]] = []
+_KEPT = {("jinja2.debug", "exec")}  # see unsafe_guard: a frame more there hides the template's line
 
 
 def swapped(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
@@ -238,7 +239,7 @@ def rebind() -> None:
             continue
         for key, value in list(held.items()):
             hooked = table.get(id(value))
-            if hooked is not None and key != "__wrapped__":
+            if hooked is not None and key != "__wrapped__" and (name, key) not in _KEPT:
                 held[key] = hooked
     _swaps.clear()
 

@@ -152,14 +152,14 @@ def _patch_code_runners() -> list[str]:
             inputs.handle(finding)
 
     # eval(expr) and exec(code) without namespaces run in the caller's: hand them on unchanged
-    def eval_(source: Any, globals: Any = None, locals: Any = None, /) -> Any:  # noqa: A002
+    def eval_(source: Any, /, globals: Any = None, locals: Any = None) -> Any:  # noqa: A002
         guard(source, "eval")
         if globals is None:
             frame = sys._getframe(1)
             globals, locals = frame.f_globals, frame.f_locals if locals is None else locals
         return original_eval(source, globals, locals)
 
-    def exec_(source: Any, globals: Any = None, locals: Any = None, /, **kwargs: Any) -> Any:  # noqa: A002
+    def exec_(source: Any, /, globals: Any = None, locals: Any = None, **kwargs: Any) -> Any:  # noqa: A002
         guard(source, "exec")
         if globals is None:
             frame = sys._getframe(1)
@@ -167,6 +167,11 @@ def _patch_code_runners() -> list[str]:
         return original_exec(source, globals, locals, **kwargs)
 
     builtins.eval, builtins.exec = context.swapped(eval_, original_eval), context.swapped(exec_, original_exec)
+    try:  # it runs its own code to rebuild a traceback, and counts the frames: ours would hide the template's line
+        import jinja2.debug
+        jinja2.debug.exec = original_exec  # type: ignore[attr-defined]
+    except ImportError:
+        pass
     return ["eval", "exec"]
 
 

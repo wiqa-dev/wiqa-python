@@ -3,16 +3,16 @@ from wiqa import context, sql_guard
 
 
 def judged(sql, *sent):
-    inputs = context.collect(query_pairs=[("q", value) for value in sent])
+    inputs = context.collect([("q", value) for value in sent], None, [], "/", [])
     return sql_guard.check(sql, inputs, "sqlite")
 
 
 def test_text_of_the_apps_own_statement():
     fixed = "SELECT * FROM signs WHERE title = ? AND state = 'open'"
+    assert judged(fixed, "SELECT * FROM")  # nobody has seen the statement yet
     assert not any(judged(fixed, sign) for sign in "*=,")
-    assert judged(fixed, "select * from")  # nobody has seen the statement yet
     assert not judged(fixed, "hello")
-    assert not any(judged(fixed, text) for text in ("'", "' ", "n'", "select * from", "= 'open'"))
+    assert not any(judged(fixed, text) for text in ("'", "' ", "n'", "SELECT * FROM", "= 'open'"))
 
     built = "SELECT * FROM signs WHERE title = '{}'".format
     assert not judged(built("hello"), "hello")
