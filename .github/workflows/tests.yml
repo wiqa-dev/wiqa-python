@@ -95,5 +95,8 @@ jobs:
       - run: bash scripts/build_engine.sh
       - run: pip install -e ".[dev]" "pytest<9"
       - run: python tests/versions/run.py
+      # what the suites themselves import; without Django, which wiqa would load and which then has no settings
+      - run: pip install coverage trio httpx2 blockbuster freezegun pytest-mock pytest-xdist pytest-codspeed trustme isal zlib_ng python-on-whales pyyaml itsdangerous python-multipart
+      - run: pip uninstall -y Django
       - run: python tests/upstream/run.py pymysql pymongo aiohttp flask starlette jinja2
       - run: WIQA_ONLY="tests/test_sql.py" python tests/upstream/run.py psycopg
