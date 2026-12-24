@@ -11,8 +11,9 @@ Same options and same decisions as the ASGI WiqaMiddleware: both call core.Engin
 
 Flask and Django turn exceptions into a 500 page before they reach us, so a database guard that
 blocks a query is noticed through RequestInputs.blocked: the app's response is held until the app
-returns, then replaced with the 403. Streaming responses whose queries run while the body is being
-iterated are not guarded at the query level (the request-level scan still applies).
+returns, then replaced with the 403. An answer made while it is being sent (a generator) is guarded piece by piece:
+its status waits for the first piece, so a refusal up to there is a 403; after it, the refused call does not run and
+the app's generator gets the error.
 """
 from __future__ import annotations
 
@@ -59,6 +60,7 @@ class WiqaWSGIMiddleware:
         cross_site: str = "log",
         trusted_origins: Iterable[str] | None = None,
         events_file: str | None = None,
+        bans_file: str | None = None,
         redirect_hosts: Iterable[str] | None = None,
         mass_assignment: str = "log",
         internal_hosts: Iterable[str] | None = None,
@@ -68,7 +70,7 @@ class WiqaWSGIMiddleware:
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
-                             max_upload, cross_site, trusted_origins, events_file,
+                             max_upload, cross_site, trusted_origins, events_file, bans_file,
                              redirect_hosts, mass_assignment, internal_hosts, html_fields)
 
     @property
@@ -159,8 +161,16 @@ class WiqaWSGIMiddleware:
                     return _respond(start_response, *engine.error_response(ref), status_text="500 Internal Server Error")
                 held.release()
                 return [body_bytes]
-            held.release()
-            return result
+            if inputs is None or _is_whole(result, environ):
+                held.release()
+                return result
+            seen = attacked  # what comes later is counted when the answer ends
+
+            def ended() -> None:
+                if attacked and not seen:
+                    engine.record_attack(ip, path, ref)
+            return _Streamed(result, held, inputs, ended,
+                             lambda finding: _respond(start_response, *engine.blocked_response(finding, ref)))
         finally:
             if token is not None:
                 context.deactivate(token)
@@ -168,6 +178,63 @@ class WiqaWSGIMiddleware:
                 engine.record_attack(ip, path, ref)
             if login_attempt and status:
                 engine.record_login(ip, path, status, ref, account)
+
+
+def _is_whole(result: Any, environ: Environ) -> bool:
+    """True when nothing of the app runs while the answer is sent; a server may also send a file its own way."""
+    wrapper = environ.get("wsgi.file_wrapper")
+    return isinstance(result, (list, tuple, bytes)) or (isinstance(wrapper, type) and isinstance(result, wrapper))
+
+
+class _Streamed:
+    """An answer whose pieces are made while it is sent, each inside the request's context."""
+
+    def __init__(self, result: Iterable[bytes], held: _HeldResponse, inputs: context.RequestInputs,
+                 ended: Callable[[], None], refuse: Callable[[Finding], Iterable[bytes]]) -> None:
+        self._result, self._held, self._inputs, self._ended, self._refuse = result, held, inputs, ended, refuse
+        self._pieces: Any = None
+        self._refusal: Any = None
+
+    def __iter__(self) -> _Streamed:
+        return self
+
+    def __next__(self) -> bytes:
+        if self._refusal is not None:
+            return next(self._refusal)
+        token = context.activate(self._inputs)
+        try:
+            if self._pieces is None:
+                self._pieces = iter(self._result)
+            piece = next(self._pieces)
+        except StopIteration:
+            if self._refused():
+                return next(self._refusal)
+            self._held.release()
+            raise
+        except context.WiqaBlocked:
+            if self._refused():
+                return next(self._refusal)
+            raise
+        finally:
+            context.deactivate(token)
+        if self._refused():
+            return next(self._refusal)
+        self._held.release()
+        return piece
+
+    def _refused(self) -> bool:
+        if self._inputs.blocked is None or self._held.sent:
+            return False
+        self._refusal = iter(self._refuse(self._inputs.blocked))
+        return True
+
+    def close(self) -> None:
+        token = context.activate(self._inputs)
+        try:
+            _close(self._result)
+        finally:
+            context.deactivate(token)
+            self._ended()
 
 
 class _HeldResponse:

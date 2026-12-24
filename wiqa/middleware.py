@@ -59,6 +59,7 @@ class WiqaMiddleware:
         cross_site: str = "log",
         trusted_origins: Iterable[str] | None = None,
         events_file: str | None = None,
+        bans_file: str | None = None,
         redirect_hosts: Iterable[str] | None = None,
         mass_assignment: str = "log",
         internal_hosts: Iterable[str] | None = None,
@@ -68,7 +69,7 @@ class WiqaMiddleware:
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
-                             max_upload, cross_site, trusted_origins, events_file,
+                             max_upload, cross_site, trusted_origins, events_file, bans_file,
                              redirect_hosts, mass_assignment, internal_hosts, html_fields)
 
     @property

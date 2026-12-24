@@ -40,10 +40,11 @@ PROXY_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "x-real-ip")
 
 def install_guards() -> list[str]:
     """Patch the database layers that are installed. Idempotent; returns what was newly patched."""
-    from . import command_guard, django_guard, driver_guard, path_guard, ssrf_guard, unsafe_guard  # local: heavy
+    from . import command_guard, django_guard, driver_guard, path_guard, ssrf_guard, template_guard, unsafe_guard  # local: heavy
 
     return (mongo_guard.install() + sql_guard.install() + django_guard.install() + driver_guard.install()
-            + command_guard.install() + path_guard.install() + ssrf_guard.install() + unsafe_guard.install())
+            + command_guard.install() + path_guard.install() + ssrf_guard.install() + unsafe_guard.install()
+            + template_guard.install())
 
 
 LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before that login path locks
@@ -70,6 +71,7 @@ class Engine:
         cross_site: str = "log",
         trusted_origins: Iterable[str] | None = None,
         events_file: str | None = None,
+        bans_file: str | None = None,
         redirect_hosts: Iterable[str] | None = None,
         mass_assignment: str = "log",
         internal_hosts: Iterable[str] | None = None,
@@ -88,7 +90,9 @@ class Engine:
         self.guard_queries = guard_queries
         self.block_message = block_message or DEFAULT_BLOCK_MESSAGE
         self.ban_message = ban_message or DEFAULT_BAN_MESSAGE
-        self.bans = ban.BanList(ban_after, ban_minutes)
+        # in monitor mode nobody is banned, so nothing is written that a later switch to block would enforce
+        self.bans = ban.BanList(ban_after, ban_minutes,
+                                file=ban.BansFile(bans_file) if bans_file and ban_after and mode == "block" else None)
         self.client_ip_header = client_ip_header.lower() if client_ip_header else None
         self._proxy_warned = False
         self.logins = ban.BanList(login_limit, login_minutes)

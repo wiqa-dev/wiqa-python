@@ -103,6 +103,16 @@ _TEXT = {
         "fix_ar": "متستخدمش pickle مع أي حاجة جاية من برا، استخدم JSON. وفي YAML استخدم yaml.safe_load بس. "
                   "ولو محتاج تخزن حاجة في cookie استخدم توقيع (itsdangerous) مع JSON.",
     },
+    "template-injection": {
+        "ar": "كلام اليوزر بقى جزء من كود القالب نفسه ({location})، يعني أي وسم يكتبه بيتنفذ على السيرفر.",
+        "en": "User text became part of the template code itself ({location}), so any tag typed in it runs on the server.",
+        "fix_ar": "ابعت كلام اليوزر كقيمة للقالب: render_template_string('أهلا {{ name }}', name=name)، ومتلزقوش في نص القالب.",
+    },
+    "xml-external-entity": {
+        "ar": "ملف XML بيطلب من السيرفر يقرا ملف أو عنوان من برا ({location}). كده المهاجم يقدر يقرا ملفات السيرفر.",
+        "en": "An XML document asks the server to read an outside file or address ({location}), which can expose server files.",
+        "fix_ar": "اقرا الـ XML بـ etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False) أو بمكتبة defusedxml.",
+    },
     "weak-password-hash": {
         "ar": "الباسورد اللي اليوزر بعته اتعمله hash بـ {detail}. ده hash سريع، ولو الداتابيز اتسربت الباسوردات هتتكسر في ساعات.",
         "en": "The password from the request was hashed with {detail}, a fast hash. If the database leaks, "

@@ -23,7 +23,7 @@ import socket
 import threading
 import unicodedata
 from typing import Any, Iterable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from . import _engine, context
 from .detect import Finding
@@ -201,7 +201,6 @@ def _install_redirects() -> list[str]:
         def get_redirect_target(self: Any, resp: Any) -> Any:
             location = original_target(self, resp)
             if location:
-                from urllib.parse import urljoin
                 follow(resp.url, urljoin(resp.url, location if isinstance(location, str)
                                          else location.decode("latin-1")))
             return location
@@ -228,6 +227,7 @@ def _install_redirects() -> list[str]:
             build._wiqa = True  # type: ignore[attr-defined]
             cls._build_redirect_request = build  # type: ignore[method-assign]
             done.append(f"httpx.{cls.__name__} redirects")
+    done += _aiohttp_redirects() + _urllib3_redirects()
     import urllib.request
     handler = urllib.request.HTTPRedirectHandler
     if not getattr(handler.redirect_request, "_wiqa", False):
@@ -242,11 +242,89 @@ def _install_redirects() -> list[str]:
     return done
 
 
+def _aiohttp_redirects() -> list[str]:
+    try:
+        from aiohttp import ClientResponse
+    except ImportError:
+        return []
+    if getattr(ClientResponse.start, "_wiqa", False):
+        return []
+    original = ClientResponse.start
+
+    async def start(self: Any, *args: Any, **kwargs: Any) -> Any:
+        response = await original(self, *args, **kwargs)
+        location = self.headers.get("Location") or self.headers.get("URI")
+        if location and 300 <= self.status < 400:
+            follow(self.url, urljoin(str(self.url), location))
+        return response
+    start._wiqa = True  # type: ignore[attr-defined]
+    ClientResponse.start = start  # type: ignore[method-assign]
+    return ["aiohttp redirects"]
+
+
+def _urllib3_redirects() -> list[str]:
+    try:
+        from urllib3 import PoolManager
+    except ImportError:
+        return []
+    if getattr(PoolManager.urlopen, "_wiqa", False):
+        return []
+    original = PoolManager.urlopen
+
+    def urlopen(self: Any, method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
+        source = getattr(_local, "urllib3", None)  # it follows a redirect by calling itself
+        if source is not None:
+            follow(source, url)
+        _local.urllib3 = url
+        try:
+            return original(self, method, url, *args, **kwargs)
+        finally:
+            _local.urllib3 = source
+    urlopen._wiqa = True  # type: ignore[attr-defined]
+    PoolManager.urlopen = urlopen  # type: ignore[method-assign]
+    return ["urllib3 redirects"]
+
+
+def watch_loop(loop_class: Any) -> list[str]:
+    """An event loop with name resolution of its own (uvloop)."""
+    if getattr(loop_class.getaddrinfo, "_wiqa", False):
+        return []
+    resolve, connect = loop_class.getaddrinfo, loop_class.create_connection
+
+    async def getaddrinfo(self: Any, host: Any, *args: Any, **kwargs: Any) -> Any:
+        results = await resolve(self, host, *args, **kwargs)
+        _report(host, results)
+        return results
+
+    async def create_connection(self: Any, protocol_factory: Any, host: Any = None, port: Any = None,
+                                *args: Any, **kwargs: Any) -> Any:
+        inputs = context.current()
+        if inputs is not None and isinstance(host, str):
+            name = _clean(host)
+            if _is_ip(name):
+                _report(host, [(None, None, None, None, (name, port))])
+            elif name in _followed(inputs) or _is_named(name, request_hosts(inputs)):
+                await getaddrinfo(self, host, port)  # it resolves inside itself, where nobody can look
+        return await connect(self, protocol_factory, host, port, *args, **kwargs)
+
+    getaddrinfo._wiqa = True  # type: ignore[attr-defined]
+    loop_class.getaddrinfo, loop_class.create_connection = getaddrinfo, create_connection
+    return [f"{loop_class.__module__} getaddrinfo"]
+
+
+def _install_uvloop() -> list[str]:
+    try:
+        from uvloop import Loop
+    except ImportError:
+        return []
+    return watch_loop(Loop)
+
+
 def install() -> list[str]:
     if getattr(socket.getaddrinfo, "_wiqa", False):
-        return _install_redirects()
+        return _install_redirects() + _install_uvloop()
     _getaddrinfo._wiqa = True  # type: ignore[attr-defined]
     socket.getaddrinfo = _getaddrinfo
     asyncio.base_events.BaseEventLoop.getaddrinfo = _loop_getaddrinfo  # type: ignore[method-assign]
     asyncio.base_events.BaseEventLoop.create_connection = _create_connection  # type: ignore[method-assign]
-    return ["socket.getaddrinfo", "asyncio getaddrinfo", "asyncio create_connection"] + _install_redirects()
+    return ["socket.getaddrinfo", "asyncio getaddrinfo", "asyncio create_connection"] + _install_redirects() + _install_uvloop()
