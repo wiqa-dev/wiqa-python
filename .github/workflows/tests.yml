@@ -95,4 +95,5 @@ jobs:
       - run: bash scripts/build_engine.sh
       - run: pip install -e ".[dev]" "pytest<9"
       - run: python tests/versions/run.py
-      - run: WIQA_ONLY="tests/test_sql.py" python tests/upstream/run.py
+      - run: python tests/upstream/run.py pymysql pymongo aiohttp flask starlette jinja2
+      - run: WIQA_ONLY="tests/test_sql.py" python tests/upstream/run.py psycopg
