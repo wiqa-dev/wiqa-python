@@ -201,6 +201,48 @@ def harmless(empty: Callable[[], Any] = lambda: None) -> Callable[[Callable[...,
     return wrap
 
 
+def like(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
+    """Marks the wrapper as ours and gives it the name, docs, module and signature of what it replaces: pickle finds a
+    function by its module and name (multiprocessing sends os.remove that way), and inspect reads its signature.
+    home: the module the function is looked up in, when that is not the one it says it comes from (os.remove says nt)."""
+    functools.update_wrapper(wrapper, original)
+    if home:
+        wrapper.__module__ = home
+    wrapper._wiqa = True  # type: ignore[attr-defined]
+    return wrapper
+
+
+_swaps: list[tuple[Any, Any]] = []
+
+
+def swapped(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
+    """like(), for a function put in place of one in a module (os.remove, socket.getaddrinfo). Modules that took the
+    original by name before wiqa was set up (from os import remove) get the wrapper too, when rebind() runs. Only for
+    functions whose guard refuses an attack: a library that kept the original in a table (aiohttp's {16: md5}) and
+    compares it with its own name (hashfunc is md5) would see two different objects. Functions that only note a
+    weakness (hashlib, jwt) use like() and stay as they were for modules that already hold them."""
+    _swaps.append((original, like(wrapper, original, home)))
+    return wrapper
+
+
+def rebind() -> None:
+    """Replace the originals held under any name in any module (not wiqa's own, nor the C parts of the standard library)."""
+    import sys
+
+    table = {id(original): hooked for original, hooked in _swaps}
+    for name, module in list(sys.modules.items()):
+        held = getattr(module, "__dict__", None)
+        compiled = str(getattr(module, "__file__", "") or "").endswith((".pyd", ".so"))  # nt, _io, _hashlib...
+        if not isinstance(held, dict) or name.startswith("wiqa") or compiled or (
+                name != "__main__" and not hasattr(module, "__file__")):
+            continue
+        for key, value in list(held.items()):
+            hooked = table.get(id(value))
+            if hooked is not None and key != "__wrapped__":
+                held[key] = hooked
+    _swaps.clear()
+
+
 def activate(inputs: RequestInputs) -> contextvars.Token:
     return _current.set(inputs)
 

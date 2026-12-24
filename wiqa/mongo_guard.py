@@ -315,7 +315,7 @@ def _judge_one_by_one(cls: type) -> None:
                 _judge(*plan, [doc])
             return doc
         setattr(step, _PATCHED, True)
-        setattr(cls, name, step)
+        setattr(cls, name, functools.update_wrapper(step, original))
 
 
 def _watch_cursors() -> None:

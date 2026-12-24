@@ -15,6 +15,7 @@ Consequences:
 """
 from __future__ import annotations
 
+import functools
 import re
 import threading
 from typing import Any, NamedTuple
@@ -128,7 +129,7 @@ def _watch_rows() -> bool:
                 stored.absorb(inputs, row)
                 yield row
         _fetchiter_impl._wiqa_rows = True  # type: ignore[attr-defined]
-        CursorResult._fetchiter_impl = _fetchiter_impl  # type: ignore[method-assign]
+        CursorResult._fetchiter_impl = functools.update_wrapper(_fetchiter_impl, original_iter)  # type: ignore[method-assign]
         done = True
     return done
 
