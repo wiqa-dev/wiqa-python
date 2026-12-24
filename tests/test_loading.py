@@ -247,3 +247,39 @@ def test_a_stored_quoted_identifier_used_as_one_is_not_second_order_injection():
 def test_eval_and_exec_take_their_namespaces_by_name_as_python_3_13_allows():
     code = "import wiqa; wiqa.install_guards(); print(eval('a', globals={'a': 5}))"
     assert python("-c", code).strip() == "5"
+
+
+EARLY = """
+import json, logging, sys
+said = []
+class Keep(logging.Handler):
+    def emit(self, record): said.append(record.getMessage())
+logging.getLogger("wiqa").addHandler(Keep())
+from werkzeug.test import Client
+from werkzeug.wrappers import Request, Response
+import sqlite3
+if {order!r} == "before import": db = sqlite3.connect(":memory:", check_same_thread=False)
+import wiqa
+if {order!r} == "before set-up": db = sqlite3.connect(":memory:", check_same_thread=False)
+
+def app(environ, start):
+    sql = "select 1 where 'a' = '%s'" % Request(environ).args["n"]
+    return Response(str(len(db.{call}(sql).fetchall())))(environ, start)
+
+guarded = wiqa.WiqaWSGIMiddleware(app, mode={mode!r})
+status = Client(guarded).get("/", query_string={{"n": "x' OR '1'='1"}}).status_code
+print(json.dumps([status, any("opened before" in line for line in said)]))
+"""
+
+
+@pytest.mark.parametrize("call", ["execute", "cursor().execute"])
+def test_a_connection_opened_above_the_middleware_is_checked(call):
+    code = EARLY.format(order="before set-up", call=call, mode="block")
+    assert json.loads(python("-c", code)) == [403, False]
+
+
+@pytest.mark.parametrize("mode", ["monitor", "block"])
+def test_a_connection_opened_before_wiqa_is_imported_is_named_in_the_log(mode):
+    """It cannot be given the checks any more, so it must never be silent."""
+    code = EARLY.format(order="before import", call="execute", mode=mode)
+    assert json.loads(python("-c", code)) == [200, True]

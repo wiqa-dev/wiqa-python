@@ -11,6 +11,8 @@ Same structural test as sql_guard (user text that breaks out of its place in the
   * sqlite3: connections made with sqlite3.connect() get checking cursors (execute, executemany,
     executescript, on the connection too); aiosqlite runs its calls in a thread, which is given the
     request's context
+sqlite3 and psycopg2 connections cannot be given the checks once they are open, so their connect() is hooked by
+`import wiqa` itself (install_connects). One opened even before that is named in the log (warn_of_early_connections).
 Modules that took connect() by name before wiqa was set up (from sqlite3 import connect) get the hooked one.
 Queries with placeholders ($1, %s, ?) and parameters never fire, whatever the user typed.
 """
@@ -18,8 +20,10 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import gc
 import importlib
 import inspect
+import logging
 import sqlite3
 import sys
 from typing import Any, Callable
@@ -407,6 +411,31 @@ def _install_aiosqlite() -> list[str]:
     _execute._wiqa = True  # type: ignore[attr-defined]
     Connection._execute = _execute  # type: ignore[method-assign]
     return ["aiosqlite.Connection"]
+
+
+def install_connects() -> None:
+    """The drivers whose open connections cannot be patched: hooked as soon as wiqa is imported, because apps often
+    connect at the top of a file, above the line that adds the middleware. Outside a request nothing is checked."""
+    _install_sqlite3()
+    _install_psycopg2()
+
+
+def warn_of_early_connections() -> int:
+    """Say so when a connection was opened before `import wiqa`: SQL sent on it is not checked.
+
+    Not asked in an app that uses SQLAlchemy or Django: they are checked at their own level, whatever the connection.
+    """
+    psycopg2 = sys.modules.get("psycopg2.extensions")
+    unchecked = [(sqlite3.Connection, _CheckedConnection)]
+    if psycopg2 is not None:
+        unchecked.append((psycopg2.connection, _Psycopg2Connection))
+    kinds = [type(thing) for thing in gc.get_objects()]
+    early = sum(any(issubclass(kind, base) and not issubclass(kind, checks) for base, checks in unchecked) for kind in kinds)
+    if early:
+        logging.getLogger("wiqa").warning(
+            "wiqa: %d sqlite3 or psycopg2 connection(s) were opened before `import wiqa`, so SQL sent on them is NOT "
+            "checked. Put `import wiqa` above the line that connects.", early)
+    return early
 
 
 def install() -> list[str]:
