@@ -41,9 +41,11 @@ def install_guards() -> list[str]:
     """Patch the database layers that are installed. Idempotent; returns what was newly patched."""
     from . import command_guard, django_guard, driver_guard, path_guard, ssrf_guard, template_guard, unsafe_guard  # local: heavy
 
-    return (mongo_guard.install() + sql_guard.install() + django_guard.install() + driver_guard.install()
+    done = (mongo_guard.install() + sql_guard.install() + django_guard.install() + driver_guard.install()
             + command_guard.install() + path_guard.install() + ssrf_guard.install() + unsafe_guard.install()
             + template_guard.install())
+    context.rebind()
+    return done
 
 
 LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before that login path locks

@@ -69,7 +69,7 @@ def _same(a: Any, b: Any) -> bool:
 
 
 def _fields_of(inputs: context.RequestInputs) -> list[tuple[str, Any]]:
-    return sent_fields(inputs.mass_body) + [(plain(k), v) for k, v in inputs.mass_pairs if is_privileged(k) and v]
+    return inputs.mass_fields
 
 
 def _enabled(inputs: context.RequestInputs | None) -> bool:

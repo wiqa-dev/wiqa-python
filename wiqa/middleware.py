@@ -385,7 +385,7 @@ def _parse(raw: bytes, is_json: bool, is_form: bool, state=None) -> tuple[Any, l
             state.safe_body = _SAFE_JSON.fullmatch(raw) is not None
         try:
             return json.loads(raw), []
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             pass  # invalid JSON is the app's problem to reject; its text is still tracked below
     try:
         return raw.decode("utf-8"), []

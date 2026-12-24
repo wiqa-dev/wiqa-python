@@ -143,7 +143,7 @@ def _check(target: Any) -> None:
         inputs.handle(finding)
 
 
-def _wrap(name: str, original: Callable[..., Any], paths: int = 1) -> Callable[..., Any]:
+def _wrap(name: str, original: Callable[..., Any], paths: int = 1, home: str = "os") -> Callable[..., Any]:
     def guarded(*args: Any, **kwargs: Any) -> Any:
         # the leading path argument(s) (rename/replace have two), or the usual keyword names
         for target in list(args[:paths]) + [kwargs[k] for k in ("file", "path", "src", "dst") if k in kwargs]:
@@ -151,10 +151,7 @@ def _wrap(name: str, original: Callable[..., Any], paths: int = 1) -> Callable[.
                 _check(target)
         return original(*args, **kwargs)
 
-    guarded.__name__ = getattr(original, "__name__", name)
-    guarded.__doc__ = getattr(original, "__doc__", None)
-    guarded._wiqa = True  # type: ignore[attr-defined]
-    return guarded
+    return context.swapped(guarded, original, home)
 
 
 _OS_FUNCTIONS = ("open", "remove", "unlink", "rmdir", "listdir", "scandir", "rename", "replace")
@@ -165,7 +162,7 @@ def install() -> list[str]:
         return []
     original_open = builtins.open
     _originals["open"] = original_open
-    guarded_open = _wrap("open", original_open)
+    guarded_open = _wrap("open", original_open, home="builtins")
     builtins.open = guarded_open
     if io.open is original_open:
         io.open = guarded_open
@@ -173,6 +170,17 @@ def install() -> list[str]:
     for name in _OS_FUNCTIONS:
         original = getattr(os, name, None)
         if original is not None and not getattr(original, "_wiqa", False):
-            setattr(os, name, _wrap(name, original, 2 if name in ("rename", "replace") else 1))
+            guarded = _wrap(name, original, 2 if name in ("rename", "replace") else 1)
+            setattr(os, name, guarded)
+            _listed_like(original, guarded)
             patched.append(f"os.{name}")
     return patched
+
+
+def _listed_like(original: Callable[..., Any], guarded: Callable[..., Any]) -> None:
+    """os.supports_fd and its relatives hold the functions themselves: shutil.rmtree picks its symlink-safe way
+    from them when it is imported, so the guarded function must be in every set its original is in."""
+    for family in ("supports_fd", "supports_dir_fd", "supports_follow_symlinks", "supports_effective_ids"):
+        members = getattr(os, family, None)
+        if members is not None and original in members:
+            members.add(guarded)

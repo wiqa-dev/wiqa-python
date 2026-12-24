@@ -28,7 +28,7 @@ from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, 
 from .detect import Finding
 from .middleware import QueryPairs
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
-from .response_guard import is_login_attempt, login_account
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_account
 
 __all__ = ["WiqaWSGIMiddleware"]
 
@@ -152,12 +152,21 @@ class WiqaWSGIMiddleware:
             if response_headers is not None:
                 engine.check_settings(response_headers, False, None, path, warnings)
             if status >= 500 and not held.sent:
-                body_bytes = b"".join(result)
-                _close(result)
-                if engine.leaked_error(body_bytes, path, ip, ref):
-                    return _respond(start_response, *engine.error_response(ref), status_text="500 Internal Server Error")
-                held.release()
-                return [body_bytes]
+                chunks = []
+                size = 0
+                pieces = iter(result)
+                for piece in pieces:
+                    chunks.append(piece)
+                    size += len(piece)
+                    if size > MAX_INSPECTED_ERROR_BODY:
+                        break
+                else:
+                    _close(result)
+                    if engine.leaked_error(b"".join(chunks), path, ip, ref):
+                        return _respond(start_response, *engine.error_response(ref), status_text="500 Internal Server Error")
+                    held.release()
+                    return chunks
+                result = _Replayed(chunks, pieces, result)
             if inputs is None or _is_whole(result, environ):
                 held.release()
                 return result
@@ -236,6 +245,25 @@ class _Streamed:
 
 def _discard(data):
     return None
+
+
+class _Replayed:
+    """The bounded prefix of an error answer, then the app's remaining pieces."""
+
+    def __init__(self, chunks: list[bytes], pieces: Any, result: Iterable[bytes]) -> None:
+        self._chunks, self._pieces, self._result = iter(chunks), pieces, result
+
+    def __iter__(self) -> _Replayed:
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            return next(self._pieces)
+
+    def close(self) -> None:
+        _close(self._result)
 
 
 class _HeldResponse:

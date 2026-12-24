@@ -41,6 +41,35 @@ class WiqaBlocked(Exception):
         self.finding = finding
 
 
+def _changed(method: Callable[..., Any]) -> Callable[..., Any]:
+    def change(self: _Strings, *args: Any, **kwargs: Any) -> Any:
+        self._known = None
+        return method(self, *args, **kwargs)
+    return change
+
+
+class _Strings(list[str]):
+    """An appendable input list whose membership index follows app edits too."""
+
+    def __init__(self, values: Iterable[str]) -> None:
+        super().__init__(values)
+        self._known: set[str] | None = None
+
+    def known(self) -> set[str]:
+        if self._known is None:
+            self._known = set(self)
+        return self._known
+
+    def append(self, value: str) -> None:
+        super().append(value)
+        if self._known is not None:
+            self._known.add(value)
+
+    for _method in ('__setitem__', '__delitem__', 'insert', 'pop', 'remove', 'clear', 'extend',
+                    '__iadd__', '__imul__', 'sort', 'reverse'):
+        locals()[_method] = _changed(getattr(list, _method))
+
+
 class _Extensions:
     __slots__ = ("__dict__",)
 
@@ -79,6 +108,7 @@ class RequestInputs(_Extensions):
     # mass assignment: the body and form fields as sent, the setting, and the log-only reporter
     mass_body: Any = None
     mass_pairs: list[tuple[str, str]] = field(default_factory=list)
+    mass_fields: list[tuple[str, Any]] = field(default_factory=list)
     mass_assignment: str = "log"
     warn: Callable[[Finding], None] | None = None
     # weaknesses in the app's code (weak hashing, JWT misuse): logged, never blocked, not an attack
@@ -96,12 +126,18 @@ class RequestInputs(_Extensions):
     def add_form(self, pairs: list[tuple[str, str]]) -> None:
         """Text fields that arrived after the app started (a form too big to read first)."""
         late = collect([], None, pairs, "", [])
-        known = set(self.strings)
-        self.strings.extend(v for v in late.strings if v not in known)
+        if not isinstance(self.strings, _Strings):
+            self.strings = _Strings(self.strings)
+        known = self.strings.known()
+        for value in late.strings:
+            if value not in known:
+                self.strings.append(value)
         self.id_values |= late.id_values
         self.operator_values.extend(late.operator_values)
         self.secrets.extend(late.secrets)
-        self.mass_pairs = [*self.mass_pairs, *pairs]
+        self.mass_pairs.extend(pairs)
+        from .mass import is_privileged, plain
+        self.mass_fields.extend((plain(k), v) for k, v in pairs if is_privileged(k) and v)
         self.overflow = self.overflow or late.overflow
         self.cache.clear()
 
@@ -172,6 +208,49 @@ def harmless(empty: Callable[[], Any] = lambda: None) -> Callable[[Callable[...,
     return wrap
 
 
+def like(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
+    """Marks the wrapper as ours and gives it the name, docs, module and signature of what it replaces: pickle finds a
+    function by its module and name (multiprocessing sends os.remove that way), and inspect reads its signature.
+    home: the module the function is looked up in, when that is not the one it says it comes from (os.remove says nt)."""
+    functools.update_wrapper(wrapper, original)
+    if home:
+        wrapper.__module__ = home
+    wrapper._wiqa = True  # type: ignore[attr-defined]
+    return wrapper
+
+
+_swaps: list[tuple[Any, Any]] = []
+_KEPT = {("jinja2.debug", "exec")}  # see unsafe_guard: a frame more there hides the template's line
+
+
+def swapped(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
+    """like(), for a function put in place of one in a module (os.remove, socket.getaddrinfo). Modules that took the
+    original by name before wiqa was set up (from os import remove) get the wrapper too, when rebind() runs. Only for
+    functions whose guard refuses an attack: a library that kept the original in a table (aiohttp's {16: md5}) and
+    compares it with its own name (hashfunc is md5) would see two different objects. Functions that only note a
+    weakness (hashlib, jwt) use like() and stay as they were for modules that already hold them."""
+    _swaps.append((original, like(wrapper, original, home)))
+    return wrapper
+
+
+def rebind() -> None:
+    """Replace the originals held under any name in any module (not wiqa's own, nor the C parts of the standard library)."""
+    import sys
+
+    table = {id(original): hooked for original, hooked in _swaps}
+    for name, module in list(sys.modules.items()):
+        held = getattr(module, "__dict__", None)
+        compiled = str(getattr(module, "__file__", "") or "").endswith((".pyd", ".so"))  # nt, _io, _hashlib...
+        if not isinstance(held, dict) or name.startswith("wiqa") or compiled or (
+                name != "__main__" and not hasattr(module, "__file__")):
+            continue
+        for key, value in list(held.items()):
+            hooked = table.get(id(value))
+            if hooked is not None and key != "__wrapped__" and (name, key) not in _KEPT:
+                held[key] = hooked
+    _swaps.clear()
+
+
 def activate(inputs: RequestInputs) -> contextvars.Token:
     return _current.set(inputs)
 
@@ -217,6 +296,9 @@ class _TextCollector:
         if trimmed[:1] in ("{", "[") and depth < 4:
             try:
                 parsed = json.loads(trimmed)
+            except RecursionError:
+                self.inputs.overflow = "too-deep"
+                return
             except ValueError:
                 return
             _walk(parsed, self.add, self.inputs, depth + 1)
@@ -287,8 +369,13 @@ def _collect_all(
     inputs.strings = list(collector.strings)
     inputs.mass_body = body
     inputs.mass_pairs = pairs
+    inputs.mass_fields = _mass_fields(body, pairs)
     return inputs
 
+
+def _mass_fields(body: Any, pairs: Iterable[tuple[str, str]]) -> list[tuple[str, Any]]:
+    from .mass import is_privileged, plain, sent_fields
+    return sent_fields(body) + [(plain(key), value) for key, value in pairs if is_privileged(key) and value]
 
 
 class _CollectedField:
@@ -332,6 +419,7 @@ class _LazyInputs(RequestInputs):
     own_host = _CollectedField("own_host", 8)
     own_hosts = _CollectedField("own_hosts", 8)
     mass_pairs = _CollectedField("mass_pairs", 16)
+    mass_fields = _CollectedField("mass_fields", 32)
 
     def _materialize(self, part) -> None:
         self._ready |= part
@@ -339,7 +427,7 @@ class _LazyInputs(RequestInputs):
         try:
             if part == 1:
                 _collect_all(query, body, form, path, headers, text_only=True, inputs=self)
-                self._ready |= 16
+                self._ready |= 16 | 32
             elif part == 2:
                 ids = self.id_values
                 for key, value in (*query, *form):
@@ -356,6 +444,8 @@ class _LazyInputs(RequestInputs):
                                         isinstance(v, str) and v and _is_secret_key(k))
             elif part == 16:
                 self.mass_pairs = list(query) + list(form)
+            elif part == 32:
+                self.mass_fields = _mass_fields(body, (*query, *form))
             else:
                 for name, value in headers:
                     name = name.lower()
