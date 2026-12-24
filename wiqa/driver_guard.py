@@ -2,8 +2,8 @@
 
 Same structural test as sql_guard (user text that breaks out of its place in the SQL), hooked on:
   * psycopg 3: Cursor / AsyncCursor / ServerCursor .execute and .executemany
-  * psycopg2: connections made with psycopg2.connect() get a checking cursor (unless the app passes
-    its own cursor_factory)
+  * psycopg2: connections made with psycopg2.connect() get checking cursors, also when the app names its
+    own cursor or connection class (RealDictCursor...)
   * asyncpg: Connection .execute / .executemany / .fetch / .fetchrow / .fetchval / .prepare / .cursor
     (pools hand these calls to a connection, so pools are covered)
   * PyMySQL, mysqlclient (MySQLdb), mysql-connector-python (pure, C and asyncio) and aiomysql:
@@ -11,6 +11,7 @@ Same structural test as sql_guard (user text that breaks out of its place in the
   * sqlite3: connections made with sqlite3.connect() get checking cursors (execute, executemany,
     executescript, on the connection too); aiosqlite runs its calls in a thread, which is given the
     request's context
+Modules that took connect() by name before wiqa was set up (from sqlite3 import connect) get the hooked one.
 Queries with placeholders ($1, %s, ?) and parameters never fire, whatever the user typed.
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ import functools
 import importlib
 import inspect
 import sqlite3
+import sys
 from typing import Any, Callable
 
 from . import context, idor, sql_guard, sql_owner, stored
@@ -172,46 +174,68 @@ def _install_psycopg2() -> list[str]:
     if getattr(psycopg2.connect, "_wiqa", False):
         return []
 
-    class WiqaCursor(psycopg2.extensions.cursor):  # type: ignore[misc, name-defined]
-        def execute(self, query: Any, vars: Any = None) -> Any:  # noqa: A002 (psycopg2's name)
-            _check(query, "postgresql", self, vars)
-            for asked in _questions(query, vars, "postgresql", "%s", self):
-                sql_owner.ask(asked, _new_cursor(self))
-            return super().execute(query, vars)
+    original = psycopg2.connect
+    base = psycopg2.extensions.connection
 
-        def executemany(self, query: Any, vars_list: Any) -> Any:
-            vars_list = list(vars_list) if vars_list is not None else None
-            _check(query, "postgresql", self, vars_list)
-            for asked in _questions(query, vars_list, "postgresql", "%s", self, many=True):
-                sql_owner.ask(asked, _new_cursor(self))
-            return super().executemany(query, vars_list)
-
-        def fetchone(self) -> Any:
-            row = super().fetchone()
-            stored.absorb(context.current(), row)
-            return row
-
-        def fetchmany(self, size: Any = None) -> Any:
-            rows = super().fetchmany(size) if size is not None else super().fetchmany()
-            stored.absorb(context.current(), rows)
-            return rows
-
-        def fetchall(self) -> Any:
-            rows = super().fetchall()
-            stored.absorb(context.current(), rows)
-            return rows
-
-    original_connect = psycopg2.connect
-
-    @functools.wraps(original_connect)
+    @functools.wraps(original)
     def connect(*args: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault("cursor_factory", WiqaCursor)
-        return original_connect(*args, **kwargs)
+        if len(args) > 1:  # connect(dsn, connection_factory, cursor_factory)
+            args = (args[0], _checked_class(args[1] or base, base, _Psycopg2Connection), *args[2:])
+        else:
+            kwargs["connection_factory"] = _checked_class(kwargs.get("connection_factory") or base, base, _Psycopg2Connection)
+        return original(*args, **kwargs)
 
-    connect._wiqa = True  # type: ignore[attr-defined]
-    connect.cursor_class = WiqaCursor  # type: ignore[attr-defined]
-    psycopg2.connect = connect
+    _replace(psycopg2, "connect", original, connect)
     return ["psycopg2.connect"]
+
+
+class _Psycopg2Connection:
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        import psycopg2.extensions
+
+        # cursor(name, cursor_factory): asked for here, set on the connection, or psycopg2's own
+        base = psycopg2.extensions.cursor
+        asked = args[1] if len(args) > 1 else kwargs.pop("cursor_factory", None)
+        factory = asked or self.cursor_factory or base  # type: ignore[attr-defined]
+        return super().cursor(*args[:1], *args[2:], cursor_factory=_checked_class(factory, base, _Psycopg2Cursor), **kwargs)  # type: ignore[misc]
+
+
+class _Psycopg2Cursor:
+    def execute(self, query: Any, vars: Any = None) -> Any:  # noqa: A002 (psycopg2's name)
+        _check(query, "postgresql", self, vars)
+        for asked in _questions(query, vars, "postgresql", "%s", self):
+            sql_owner.ask(asked, _new_cursor(self))
+        return super().execute(query, vars)  # type: ignore[misc]
+
+    def executemany(self, query: Any, vars_list: Any) -> Any:
+        vars_list = list(vars_list) if vars_list is not None else None
+        _check(query, "postgresql", self, vars_list)
+        for asked in _questions(query, vars_list, "postgresql", "%s", self, many=True):
+            sql_owner.ask(asked, _new_cursor(self))
+        return super().executemany(query, vars_list)  # type: ignore[misc]
+
+    def fetchone(self) -> Any:
+        return _kept(super().fetchone())  # type: ignore[misc]
+
+    def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
+        return _kept(super().fetchmany(*args, **kwargs))  # type: ignore[misc]
+
+    def fetchall(self) -> Any:
+        return _kept(super().fetchall())  # type: ignore[misc]
+
+    def __next__(self) -> Any:
+        return _kept(super().__next__())  # type: ignore[misc]
+
+
+def _replace(owner: Any, name: str, original: Any, hooked: Any) -> None:
+    """Put the hooked function in place, also where a module took the original by name before."""
+    hooked._wiqa = True
+    setattr(owner, name, hooked)
+    for module in list(sys.modules.values()):
+        held = getattr(module, "__dict__", None)
+        if isinstance(held, dict) and module is not sys.modules[__name__]:
+            for key in [k for k, v in list(held.items()) if v is original]:
+                held[key] = hooked
 
 
 def _install_asyncpg() -> list[str]:
@@ -341,9 +365,7 @@ def _install_sqlite3() -> list[str]:
                                                _CheckedConnection)
         return original(*args, **kwargs)
 
-    connect._wiqa = True  # type: ignore[attr-defined]
-    sqlite3.connect = connect  # type: ignore[assignment]
-    sqlite3.dbapi2.connect = connect  # type: ignore[attr-defined]
+    _replace(sqlite3, "connect", original, connect)
     return ["sqlite3.connect"]
 
 

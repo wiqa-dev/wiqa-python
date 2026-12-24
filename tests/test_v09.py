@@ -275,10 +275,19 @@ def test_psycopg_and_pymysql_f_string_injection_is_blocked():
 
 def test_psycopg2_connections_get_a_checking_cursor():
     import psycopg2
+
+    from wiqa import driver_guard
     import psycopg2.extensions
 
     install_guards()
-    assert issubclass(psycopg2.connect.cursor_class, psycopg2.extensions.cursor)
+    given = {}
+    psycopg2._connect, original = (lambda dsn, connection_factory=None, **kw: given.update(f=connection_factory)), psycopg2._connect
+    try:
+        psycopg2.connect("dbname=x")
+    finally:
+        psycopg2._connect = original
+    assert issubclass(given["f"], psycopg2.extensions.connection)
+    assert given["f"].cursor is driver_guard._Psycopg2Connection.cursor
 
 
 def test_drivers_do_nothing_outside_requests():

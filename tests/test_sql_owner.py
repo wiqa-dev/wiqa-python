@@ -10,7 +10,7 @@ from sqlalchemy import Integer, String, create_engine, delete, select, text, upd
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import StaticPool
 
-from wiqa import context, driver_guard, owned_by, set_user, sql_guard
+from wiqa import context, driver_guard, owned_by, set_user, sql_guard, sql_owner
 from wiqa.idor import clear_rules
 
 
@@ -139,3 +139,31 @@ def test_aiosqlite():
             finally:
                 context.deactivate(token)
     asyncio.run(main())
+
+
+def test_connect_taken_by_name_before_wiqa():
+    import subprocess
+    import sys
+    code = ("from sqlite3 import connect\nimport sqlite3, wiqa\nfrom wiqa import driver_guard\n"
+            "driver_guard.install()\nprint(connect is sqlite3.connect, type(connect(':memory:')).__mro__[1].__name__)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.split() == ["True", "_CheckedConnection"]
+
+
+def test_psycopg2_checks_the_cursor_classes_an_app_names():
+    extras = pytest.importorskip("psycopg2.extras")
+    for factory in (extras.RealDictCursor, extras.DictCursor, extras.NamedTupleCursor):
+        cls = driver_guard._checked_class(factory, extras._cursor, driver_guard._Psycopg2Cursor)
+        assert issubclass(cls, factory) and cls.execute is driver_guard._Psycopg2Cursor.execute
+
+
+def test_a_passing_failure_does_not_turn_the_rule_off(caplog):
+    sql = "select total from orders where id = ?"
+
+    def lose_the_connection():
+        sql_owner.question(sql, (2,), "sqlite", "?").failed(TimeoutError("the server did not answer"))
+
+    with caplog.at_level(logging.WARNING, "wiqa"):
+        as_ali({"id": 2}, lose_the_connection)
+    assert "unchecked" in caplog.text
+    assert as_ali({"id": 2}, lambda: database().execute(sql, (2,))) == "idor"

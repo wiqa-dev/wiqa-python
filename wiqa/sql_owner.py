@@ -20,7 +20,7 @@ from .detect import Finding
 
 MARK = "/* wiqa owner */ "
 _SIMPLE = re.compile(r"[a-z_][a-z0-9_]*")
-_broken: set[int] = set()  # rules whose lookup failed: reported once, then left out
+_broken: set[idor.TableRule] = set()  # rules whose lookup failed: reported once, then left out
 
 
 def _plain(name: str) -> str:
@@ -66,9 +66,15 @@ class Question:
         self.inputs.judged.update((self.table, str(v)) for v in self.values)
 
     def failed(self, error: Exception) -> None:
-        _broken.add(id(self.rule))
-        logging.getLogger("wiqa").warning("wiqa: the owner of %s could not be read (%s), so owned_by(%r, %r) is off "
-                                          "for SQL", self.table, error, self.table, self.rule.field)
+        """A database that says the column does not exist turns the rule off (asking again would only break the
+        app's transaction). Anything else (a timeout, a lost connection) concerns this statement alone."""
+        log = logging.getLogger("wiqa").warning
+        if self.rule.field.lower() in str(error).lower():
+            _broken.add(self.rule)
+            log("wiqa: %s has no column %s (%s), so owned_by(%r, %r) is off for SQL",
+                self.table, self.rule.field, error, self.table, self.rule.field)
+        else:
+            log("wiqa: the owner of %s could not be read (%s), so this statement ran unchecked", self.table, error)
 
 
 class _Row(dict):
@@ -91,7 +97,7 @@ def question(sql: Any, params: Any, dialect: str, style: str) -> Question | None
     written, mentioned, selected, conditions = record
     table = _plain(written)
     rule = idor.table_rules.get(table)
-    if rule is None or id(rule) in _broken:
+    if rule is None or rule in _broken:
         return None
     owner = rule.field.lower()
     if owner in mentioned:
