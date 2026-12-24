@@ -209,3 +209,18 @@ print(json.dumps([before, shown()]))
                    "(which takes the first frame under its own) loses the template's line. Needs another way to see exec.")
 def test_a_template_error_still_names_the_template_and_no_frame_of_wiqa():
     assert json.loads(python("-c", EXEC_FRAME)) == [True, True]
+
+
+IDENTITY = '''
+import hashlib, json
+from hashlib import md5, sha1
+BY_LENGTH = {16: md5, 20: sha1}  # aiohttp keeps its digests like this and asks `hashfunc is md5`
+import wiqa
+wiqa.install_guards()
+print(json.dumps([BY_LENGTH[16] is md5, BY_LENGTH[20] is sha1, hashlib.md5(b"x").hexdigest() == md5(b"x").hexdigest()]))
+'''
+
+
+def test_a_function_kept_in_a_table_is_still_the_one_the_module_names():
+    """aiohttp refuses md5 fingerprints by `hashfunc is md5`; a module's name and its table must not part."""
+    assert json.loads(python("-c", IDENTITY)) == [True, True, True]

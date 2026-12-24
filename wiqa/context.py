@@ -184,7 +184,10 @@ _swaps: list[tuple[Any, Any]] = []
 
 def swapped(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
     """like(), for a function put in place of one in a module (os.remove, socket.getaddrinfo). Modules that took the
-    original by name before wiqa was set up (from os import remove) get the wrapper too, when rebind() runs."""
+    original by name before wiqa was set up (from os import remove) get the wrapper too, when rebind() runs. Only for
+    functions whose guard refuses an attack: a library that kept the original in a table (aiohttp's {16: md5}) and
+    compares it with its own name (hashfunc is md5) would see two different objects. Functions that only note a
+    weakness (hashlib, jwt) use like() and stay as they were for modules that already hold them."""
     _swaps.append((original, like(wrapper, original, home)))
     return wrapper
 

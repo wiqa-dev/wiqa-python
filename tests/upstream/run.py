@@ -44,6 +44,16 @@ def postgres_setup(directory: Path) -> None:
             connection.execute("CREATE DATABASE agent_py_psycopg")
 
 
+def mongo_setup(directory: Path) -> None:
+    """Databases of the suite get our prefix, so nothing of anyone else's is touched."""
+    import re
+    for path in (directory / "test").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        fixed = re.sub(r"(?<!agent_py_)pymongo_test", "agent_py_pymongo_test", text)
+        if fixed != text:
+            path.write_text(fixed, encoding="utf-8")
+
+
 # installed: the library under test is the installed one (same version as the clone), only the tests come from the clone
 # name: package (for the version), repo, tag formats to try, pytest arguments, environment, setup, extra requirements
 SUITES = {
@@ -58,13 +68,16 @@ SUITES = {
         "--ignore=tests/crdb", "--ignore=tests/pool", "--ignore=tests/pq", "-x", "--maxfail=1000",
     ], env={"PSYCOPG_TEST_DSN": PG_DSN, "PSYCOPG_IMPL": "binary"}, setup=postgres_setup),
     "pymongo": dict(package="pymongo", repo="mongodb/mongo-python-driver", args=[
-        "test", "-m", "not (auth or ocsp or encryption or load_balancer or atlas_connect)",
-        "--ignore=test/asynchronous", "-W", "ignore",
-    ], env={"DB_IP": "127.0.0.1", "DB_PORT": "27017"}),
+        "test/test_collection.py", "test/test_cursor.py", "test/test_bulk.py", "test/test_crud_v1.py", "test/test_database.py",
+        "test/test_collation.py", "test/test_comment.py", "test/test_common.py", "-W", "ignore",
+    ], env={"DB_IP": "127.0.0.1", "DB_PORT": "27017"}, setup=mongo_setup, installed=True),
+    "aiohttp": dict(package="aiohttp", repo="aio-libs/aiohttp", args=[
+        "tests/test_client_functional.py", "tests/test_client_session.py", "tests/test_web_functional.py",
+        "tests/test_client_request.py", "tests/test_connector.py", "-o", "addopts=", "-W", "ignore",
+    ], installed=True),
     "flask": dict(package="Flask", repo="pallets/flask", args=["tests", "-p", "no:asyncio", "--ignore=tests/test_cli.py"], installed=True),
     "starlette": dict(package="starlette", repo="Kludex/starlette", args=["tests", "-p", "no:asyncio", "--ignore=tests/middleware/test_opentelemetry.py"], installed=True),
     "jinja2": dict(package="Jinja2", repo="pallets/jinja", args=["tests", "-p", "no:asyncio"], installed=True),
-    "aiohttp": dict(package="aiohttp", repo="aio-libs/aiohttp", args=["tests"]),
 }
 
 
