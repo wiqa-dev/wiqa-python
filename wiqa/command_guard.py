@@ -251,5 +251,5 @@ def install() -> list[str]:
     if getattr(subprocess.Popen.__init__, "_wiqa", False):
         return []
     subprocess.Popen.__init__ = context.like(_popen_init, _original_popen_init)  # type: ignore[method-assign]
-    os.system = context.like(_system, _original_system, "os")
+    os.system = context.swapped(_system, _original_system, "os")
     return ["subprocess.Popen", "os.system"]

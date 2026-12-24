@@ -166,7 +166,7 @@ def _patch_code_runners() -> list[str]:
             globals, locals = frame.f_globals, frame.f_locals if locals is None else locals
         return original_exec(source, globals, locals, **kwargs)
 
-    builtins.eval, builtins.exec = context.like(eval_, original_eval), context.like(exec_, original_exec)
+    builtins.eval, builtins.exec = context.swapped(eval_, original_eval), context.swapped(exec_, original_exec)
     return ["eval", "exec"]
 
 
@@ -235,7 +235,7 @@ def _patch_pickle() -> list[str]:
         _guard_deserialize(data, "pickle")
         return original(data, *args, **kwargs)
 
-    pickle.loads = context.like(loads, original, "pickle")
+    pickle.loads = context.swapped(loads, original, "pickle")
     return ["pickle.loads"]
 
 
@@ -254,7 +254,7 @@ def _patch_yaml() -> list[str]:
             _guard_deserialize(stream, "yaml")
         return original_load(stream, Loader, *args, **kwargs)
 
-    yaml.load = context.like(load, original_load)
+    yaml.load = context.swapped(load, original_load)
     patched = ["yaml.load"]
     for name, original in (("unsafe_load", original_unsafe),):
         if original is None:
@@ -264,7 +264,7 @@ def _patch_yaml() -> list[str]:
             def wrapper(stream: Any, *args: Any, **kwargs: Any) -> Any:
                 _guard_deserialize(stream, "yaml")
                 return orig(stream, *args, **kwargs)
-            return context.like(wrapper, orig)
+            return context.swapped(wrapper, orig)
 
         setattr(yaml, name, make(original))
         patched.append(f"yaml.{name}")
@@ -284,7 +284,7 @@ def _patch_hashlib() -> list[str]:
             def constructor(*args: Any, **kwargs: Any) -> Any:
                 _guard_hash(args[0] if args else kwargs.get("data", kwargs.get("string")), algorithm)
                 return orig(*args, **kwargs)
-            constructor = context.like(constructor, orig, "hashlib")
+            constructor = context.swapped(constructor, orig, "hashlib")
             constructor.__name__ = constructor.__qualname__ = algorithm  # hashlib finds it by that name
             return constructor
 
@@ -297,7 +297,7 @@ def _patch_hashlib() -> list[str]:
             _guard_hash(args[0] if args else kwargs.get("data", kwargs.get("string")), name.lower())
         return original_new(name, *args, **kwargs)
 
-    hashlib.new = context.like(new, original_new)
+    hashlib.new = context.swapped(new, original_new)
     return patched + ["hashlib.new"]
 
 
@@ -318,7 +318,7 @@ def _patch_jwt_module(module: Any, label: str) -> list[str]:
             _note(finding)
         return original_decode(token, key, *args, **kwargs)
 
-    module.encode, module.decode = context.like(encode, original_encode), context.like(decode, original_decode)
+    module.encode, module.decode = context.swapped(encode, original_encode), context.swapped(decode, original_decode)
     return [f"{label}.encode", f"{label}.decode"]
 
 

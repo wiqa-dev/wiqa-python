@@ -320,7 +320,7 @@ def _install_uvloop() -> list[str]:
 def install() -> list[str]:
     if getattr(socket.getaddrinfo, "_wiqa", False):
         return _install_redirects() + _install_uvloop()
-    socket.getaddrinfo = context.like(_getaddrinfo, _original_getaddrinfo)
+    socket.getaddrinfo = context.swapped(_getaddrinfo, _original_getaddrinfo)
     loop = asyncio.base_events.BaseEventLoop
     loop.getaddrinfo = context.like(_loop_getaddrinfo, _original_loop_getaddrinfo)  # type: ignore[method-assign]
     loop.create_connection = context.like(_create_connection, _original_create_connection)  # type: ignore[method-assign]

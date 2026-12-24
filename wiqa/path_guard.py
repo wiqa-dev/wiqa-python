@@ -151,7 +151,7 @@ def _wrap(name: str, original: Callable[..., Any], paths: int = 1, home: str = "
                 _check(target)
         return original(*args, **kwargs)
 
-    return context.like(guarded, original, home)
+    return context.swapped(guarded, original, home)
 
 
 _OS_FUNCTIONS = ("open", "remove", "unlink", "rmdir", "listdir", "scandir", "rename", "replace")

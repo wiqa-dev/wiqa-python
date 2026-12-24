@@ -179,6 +179,34 @@ def like(wrapper: Callable[..., Any], original: Any, home: str | None = None) ->
     return wrapper
 
 
+_swaps: list[tuple[Any, Any]] = []
+
+
+def swapped(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
+    """like(), for a function put in place of one in a module (os.remove, socket.getaddrinfo). Modules that took the
+    original by name before wiqa was set up (from os import remove) get the wrapper too, when rebind() runs."""
+    _swaps.append((original, like(wrapper, original, home)))
+    return wrapper
+
+
+def rebind() -> None:
+    """Replace the originals held under any name in any module (not wiqa's own, nor the C parts of the standard library)."""
+    import sys
+
+    table = {id(original): hooked for original, hooked in _swaps}
+    for name, module in list(sys.modules.items()):
+        held = getattr(module, "__dict__", None)
+        compiled = str(getattr(module, "__file__", "") or "").endswith((".pyd", ".so"))  # nt, _io, _hashlib...
+        if not isinstance(held, dict) or name.startswith("wiqa") or compiled or (
+                name != "__main__" and not hasattr(module, "__file__")):
+            continue
+        for key, value in list(held.items()):
+            hooked = table.get(id(value))
+            if hooked is not None and key != "__wrapped__":
+                held[key] = hooked
+    _swaps.clear()
+
+
 def activate(inputs: RequestInputs) -> contextvars.Token:
     return _current.set(inputs)
 
