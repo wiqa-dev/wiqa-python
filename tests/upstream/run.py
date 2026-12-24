@@ -3,6 +3,9 @@ made during a request (wiqa_plugin.py). A test that passes without Wiqa and not 
 
     python tests/upstream/run.py            all of them
     python tests/upstream/run.py pymysql    one (needs the servers of tests.yml for the database ones)
+    WIQA_ONLY="tests/test_sql.py" python tests/upstream/run.py psycopg      only these files of the suite (psycopg's takes 40 minutes)
+
+Each test counts as one request (state left by the one before is cleared). Needs pytest older than 9 for flask's suite.
 
 The libraries' sources are cloned (at the tag of the installed version) under WIQA_UPSTREAM, by default a folder
 in the temp directory. Database suites use databases whose names start with agent_py_ and never touch others.
@@ -64,7 +67,7 @@ SUITES = {
         "--deselect", "pymysql/tests/test_issues.py::TestGitHubIssues::test_issue_17",
     ], setup=mysql_setup),
     "psycopg": dict(package="psycopg", repo="psycopg/psycopg", args=[
-        "tests", "-m", "not slow and not timing and not gc", "-p", "no:randomly", "-p", "no:asyncio",
+        *os.environ.get("WIQA_ONLY", "tests").split(), "-m", "not slow and not timing and not gc", "-p", "no:randomly", "-p", "no:asyncio",
         "--ignore=tests/crdb", "--ignore=tests/pool", "--ignore=tests/pq", "-x", "--maxfail=1000",
     ], env={"PSYCOPG_TEST_DSN": PG_DSN, "PSYCOPG_IMPL": "binary"}, setup=postgres_setup),
     "pymongo": dict(package="pymongo", repo="mongodb/mongo-python-driver", args=[

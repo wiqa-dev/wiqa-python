@@ -92,4 +92,10 @@ note("READY", MODE)
 
 
 def pytest_runtest_setup(item) -> None:
+    """Each test is one request: what the last one read back from its database is forgotten."""
     _test[0] = item.nodeid
+    request.stored.clear()
+    request.cache.clear()
+    request.seen.clear()
+    request.judged.clear()
+    request.blocked = None

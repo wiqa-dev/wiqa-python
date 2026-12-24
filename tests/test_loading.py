@@ -224,3 +224,25 @@ print(json.dumps([BY_LENGTH[16] is md5, BY_LENGTH[20] is sha1, hashlib.md5(b"x")
 def test_a_function_kept_in_a_table_is_still_the_one_the_module_names():
     """aiohttp refuses md5 fingerprints by `hashfunc is md5`; a module's name and its table must not part."""
     assert json.loads(python("-c", IDENTITY)) == [True, True, True]
+
+
+@pytest.mark.xfail(strict=True, reason="a name read back as a whole quoted identifier (what regtype::text prints, psycopg's "
+                   "TypeInfo.fetch) and put in as one is refused as second-order injection in block mode: the engine's call")
+def test_a_stored_quoted_identifier_used_as_one_is_not_second_order_injection():
+    code = textwrap.dedent("""
+        import json, sqlite3, wiqa
+        from wiqa import context
+        wiqa.install_guards()
+        inputs = context.collect([], None, [], "/", [])
+        inputs.mode = "block"
+        context.activate(inputs)
+        db = sqlite3.connect(":memory:")
+        db.execute("create table t (name text)")
+        db.execute("insert into t values (?)", ('"a-b"',))
+        name = db.execute("select name from t").fetchone()[0]
+        try:
+            print(json.dumps(db.execute(f"select 1 as {name}").fetchall()))
+        except context.WiqaBlocked as blocked:
+            print(json.dumps(blocked.finding.kind))
+    """)
+    assert json.loads(python("-c", code)) == [[1]]
