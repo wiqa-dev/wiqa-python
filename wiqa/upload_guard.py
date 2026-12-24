@@ -15,6 +15,7 @@ The file name also joins the request's strings, so the path guard sees "../../et
 """
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from email.message import Message
@@ -24,7 +25,7 @@ from urllib.parse import unquote
 from .detect import Finding
 
 DEFAULT_MAX_UPLOAD = 20_000_000
-SNIFF_BYTES = 64_000  # content checked per file: enough for headers, markup and embedded code
+READER_CHARS = 1_000_000  # markup up to this size is read tag by tag; beyond it the plain search below decides
 
 _IMAGE = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "avif"}
 _DOCUMENT = {"pdf", "txt", "csv", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "rtf"}
@@ -37,25 +38,59 @@ _SERVER_CONFIG = {".htaccess", "web.config", ".user.ini"}
 _MARKUP_EXT = {"html", "htm", "xhtml", "shtml", "xml", "xsl", "xslt"}
 _MARKUP_TYPE = re.compile(r"text/html|^(?:application|text)/(?:xhtml\+)?xml")
 
-_SERVER_CODE = re.compile(rb"<\?php|<\?=|<%[=@\s]|<jsp:", re.IGNORECASE)
+_SERVER_CODE = re.compile(rb"<\?(?!xml\b)|<%|<jsp:", re.IGNORECASE)
 _MARKUP_START = re.compile(rb"^\s*(?:<!doctype\s+html|<html|<script|<svg|<\?xml|<iframe|<body|<head|<meta"
                            rb"|<object|<embed)", re.IGNORECASE)
 # Elements that run or embed code wherever they appear (x:script covers an XHTML namespace inside XML).
-_ACTIVE_ELEMENT = re.compile(r"<(?:[a-z][\w-]*:)?(?:script|iframe|object|embed|foreignobject)\b", re.IGNORECASE)
+_ACTIVE_ELEMENT = re.compile(r"<(?:[a-z][\w-]{0,60}:)?(?:script|iframe|object|embed|foreignobject)\b")  # lower case
 _SCRIPT_IN_IMAGE = re.compile(rb"<script[\s>]", re.IGNORECASE)  # GIF89a/<script> runs if sniffed as HTML
 _LINK_ATTRIBUTE = re.compile(r"^(?:xlink:)?(?:href|src|action|formaction|values|to|from|by)$")
+# What the tag reader looks for, as text anywhere: rules most files out, and decides the huge ones, so padding
+# in front of the script hides nothing. Each pattern starts with fixed text and runs in one pass (20 MB of
+# hostile markup: well under a second).
+_TO_SPACE = str.maketrans(dict.fromkeys("\t\n\r\f\v/\"'", " "))
+_HANDLER_TEXT = re.compile(r" on(?!(?:e|es|ce|ly|to|going|ward)\b)[a-z]+ *=")
+_ANIMATED_HANDLER = re.compile(r"attributename=[\"']?(?:on|&)")
+_ENTITY_LINK = re.compile(r"=[\"']?&")
+_HIDDEN_LINK = re.compile(r"(?:href|src|action|values|to|from|by)=[\"']?[^>\"'=]{0,160}&(?:#|colon|tab|newline)")
+
+
+def _may_run(lowered: str) -> bool:
+    if _HANDLER_TEXT.search(lowered.translate(_TO_SPACE)):
+        return True
+    packed = "".join(lowered.split())
+    if "attributename=" in packed and _ANIMATED_HANDLER.search(packed):
+        return True
+    return "javascript:" in packed or ("&" in packed and bool(_ENTITY_LINK.search(packed) or _HIDDEN_LINK.search(packed)))
+
+
 _HANDLER = re.compile(r"^on[a-z]+$")
 _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:.-")
 _ASCII_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+_OWN_ENTITY = re.compile(r"\s*&(?!(?:amp|quot|apos|lt|gt|#|colon|tab|newline)\b|#)", re.IGNORECASE)  # "&x;", defined in the file
+LINK_CHARS = 160  # "javascript:" with every letter written as &#x0000006a;
+
+
+def _markup_text(content: bytes) -> str:
+    """One character per byte, except UTF-16 markup, which browsers read and a byte search would not."""
+    if content[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return content.decode("utf-16", errors="replace")
+    return content.decode("latin-1")
 
 
 def active_markup(head: bytes) -> bool:
     """True when markup carries script: an active element, an on* handler, a javascript: link target, or
     SVG animation that sets one (<set attributeName="onmouseover">). One pass with a small tag reader, so
     a crafted file cannot make it slow. "javascript:" as plain text (a drawing's title) is not script."""
-    t = head.decode("latin-1")
-    if _ACTIVE_ELEMENT.search(t):
+    t = _markup_text(head)
+    lowered = t.lower()
+    if _ACTIVE_ELEMENT.search(lowered):
         return True
+    may_run = _may_run(lowered)
+    if not may_run or len(t) > READER_CHARS:
+        return may_run
     n = len(t)
 
     def skip_space(k: int) -> int:
@@ -98,10 +133,11 @@ def active_markup(head: bytes) -> bool:
                 v = skip_space(eq + 1)
                 if v < n and t[v] in "\"'":
                     v += 1
-                value = "".join(t[v:v + 40].split()).lower()
+                written = t[v:v + LINK_CHARS]
+                value = "".join(html.unescape(written).split()).lower()
                 if _HANDLER.match(name):
                     return True
-                if _LINK_ATTRIBUTE.match(name) and value.startswith("javascript:"):
+                if _LINK_ATTRIBUTE.match(name) and (value.startswith("javascript:") or _OWN_ENTITY.match(written)):
                     return True
                 if name == "attributename" and re.match(r"on[a-z]", value):
                     return True
@@ -110,7 +146,7 @@ def active_markup(head: bytes) -> bool:
     return False
 
 
-_PHP_IN_BINARY = re.compile(rb"<\?php", re.IGNORECASE)  # 5 bytes: never there by chance in a real photo
+_PHP_IN_BINARY = re.compile(rb"<\?php(?:\s|$)", re.IGNORECASE)  # PHP needs the space; never there by chance in a photo
 _PROGRAM_MAGIC = (b"MZ", b"\x7fELF")
 
 
@@ -119,7 +155,7 @@ class Upload:
     field: str
     filename: str
     content_type: str
-    head: bytes  # the first SNIFF_BYTES of the content
+    head: bytes  # the whole content: code can sit behind any amount of padding
 
 
 def parse_multipart(body: bytes, content_type: str) -> tuple[list[tuple[str, str]], list[Upload]]:
@@ -149,7 +185,7 @@ def parse_multipart(body: bytes, content_type: str) -> tuple[list[tuple[str, str
                 fields.append((name, content.decode("utf-8", errors="replace")))
             continue
         files.append(Upload(name or "", filename, str(headers.get("content-type", "")).lower(),
-                            content[:SNIFF_BYTES]))
+                            content))
     return fields, files
 
 
@@ -193,7 +229,7 @@ def check_upload(upload: Upload) -> Finding | None:
 def _disguised(head: bytes, ext: str) -> bool:
     if _PHP_IN_BINARY.search(head):
         return True  # PHP hidden in a picture: runs if the server ever includes the file
-    if _MARKUP_START.match(head[:2048]) and active_markup(head):
+    if _MARKUP_START.match(_markup_text(head[:2048]).removeprefix("\ufeff").removeprefix("\xef\xbb\xbf").encode("utf-8")) and active_markup(head):
         return True  # a web page with script, named like a picture or a document
     if ext in _IMAGE and _SCRIPT_IN_IMAGE.search(head):
         return True  # an image that is also a page: runs if a browser ever sniffs it as HTML

@@ -6,18 +6,29 @@ Same structural test as sql_guard (user text that breaks out of its place in the
     its own cursor_factory)
   * asyncpg: Connection .execute / .executemany / .fetch / .fetchrow / .fetchval / .prepare / .cursor
     (pools hand these calls to a connection, so pools are covered)
-  * PyMySQL: Cursor.execute / executemany (the SQL text before PyMySQL fills in the parameters)
-Queries with placeholders ($1, %s) and parameters never fire, whatever the user typed.
+  * PyMySQL, mysqlclient (MySQLdb), mysql-connector-python (pure, C and asyncio) and aiomysql:
+    Cursor.execute / executemany (the SQL text before the driver fills in the parameters)
+  * sqlite3: connections made with sqlite3.connect() get checking cursors (execute, executemany,
+    executescript, on the connection too); aiosqlite runs its calls in a thread, which is given the
+    request's context
+Queries with placeholders ($1, %s, ?) and parameters never fire, whatever the user typed.
 """
 from __future__ import annotations
 
+import contextvars
 import functools
+import importlib
 import inspect
+import sqlite3
 from typing import Any, Callable
 
 from . import context, sql_guard, stored
 
 FETCH = ("fetchone", "fetchmany", "fetchall")
+RUN = ("execute", "executemany")
+# module -> the driver's own cursor classes are found by looking for these methods
+MYSQL_MODULES = ("MySQLdb.cursors", "mysql.connector.cursor", "mysql.connector.cursor_cext",
+                 "mysql.connector.aio.cursor", "mysql.connector.aio.cursor_cext", "aiomysql.cursors")
 
 
 def _check(query: Any, dialect: str, cursor: Any = None, params: Any = None) -> None:
@@ -166,5 +177,135 @@ def _install_pymysql() -> list[str]:
     return ["pymysql.Cursor"] if _patch(Cursor, ("execute", "executemany"), "mysql") else []
 
 
+def _install_mysql() -> list[str]:
+    """mysqlclient, mysql-connector-python and aiomysql: each cursor class that runs or fetches itself."""
+    done = []
+    for name in MYSQL_MODULES:
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        for cls in list(vars(module).values()):
+            if not isinstance(cls, type) or cls.__module__ != name:
+                continue
+            if _patch(cls, RUN, "mysql"):
+                done.append(f"{name}.{cls.__name__}")
+            stored.watch_methods(cls, FETCH)
+    return done
+
+
+# ---------- sqlite3 ----------
+# sqlite3's classes are written in C and cannot be patched, so connect() hands out subclasses.
+
+class _CheckedCursor:
+    # keywords are passed on as they came: an app's own cursor class may take some
+    def execute(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        _check(sql, "sqlite", None, args[0] if args else next(iter(kwargs.values()), None))
+        return super().execute(sql, *args, **kwargs)  # type: ignore[misc]
+
+    def executemany(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        if args and not isinstance(args[0], (list, tuple)) and context.current() is not None:
+            args = (list(args[0]), *args[1:])  # a generator can be read once only
+        _check(sql, "sqlite", None, args[0] if args else next(iter(kwargs.values()), None))
+        return super().executemany(sql, *args, **kwargs)  # type: ignore[misc]
+
+    def executescript(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        _check(sql, "sqlite")
+        return super().executescript(sql, *args, **kwargs)  # type: ignore[misc]
+
+    def fetchone(self) -> Any:
+        return _kept(super().fetchone())  # type: ignore[misc]
+
+    def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
+        return _kept(super().fetchmany(*args, **kwargs))  # type: ignore[misc]
+
+    def fetchall(self) -> Any:
+        return _kept(super().fetchall())  # type: ignore[misc]
+
+    def __next__(self) -> Any:
+        return _kept(super().__next__())  # type: ignore[misc]
+
+
+class _CheckedConnection:
+    def cursor(self, factory: Any = sqlite3.Cursor) -> Any:
+        return super().cursor(_checked_class(factory, sqlite3.Cursor, _CheckedCursor))  # type: ignore[misc]
+
+    def execute(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._shortcut("execute", sql, *args, **kwargs)
+
+    def executemany(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._shortcut("executemany", sql, *args, **kwargs)
+
+    def executescript(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._shortcut("executescript", sql, *args, **kwargs)
+
+    def _shortcut(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """What the C method does: a new cursor, and the call on it. The app's own override still runs."""
+        own = getattr(super(), method)
+        if inspect.isbuiltin(own):
+            return getattr(sqlite3.Connection.cursor(self, _CheckedPlainCursor), method)(*args, **kwargs)  # type: ignore[arg-type]
+        _check(args[0], "sqlite")
+        return own(*args, **kwargs)
+
+
+def _kept(result: Any) -> Any:
+    stored.absorb(context.current(), result)
+    return result
+
+
+@functools.lru_cache(maxsize=64)
+def _checked_class(factory: Any, base: type, checks: type) -> Any:
+    """The app's own class (or sqlite3's) with the checks in front. A factory function is left as it is."""
+    if not isinstance(factory, type) or not issubclass(factory, base) or issubclass(factory, checks):
+        return factory
+    return type(factory.__name__, (checks, factory), {"__module__": factory.__module__, "__doc__": factory.__doc__})
+
+
+_CheckedPlainCursor = _checked_class(sqlite3.Cursor, sqlite3.Cursor, _CheckedCursor)
+FACTORY_POSITION = 5  # connect(database, timeout, detect_types, isolation_level, check_same_thread, factory)
+
+
+def _install_sqlite3() -> list[str]:
+    original = sqlite3.connect
+    if getattr(original, "_wiqa", False):
+        return []
+
+    @functools.wraps(original)
+    def connect(*args: Any, **kwargs: Any) -> Any:
+        if len(args) > FACTORY_POSITION:
+            factory = _checked_class(args[FACTORY_POSITION], sqlite3.Connection, _CheckedConnection)
+            args = (*args[:FACTORY_POSITION], factory, *args[FACTORY_POSITION + 1:])
+        else:
+            kwargs["factory"] = _checked_class(kwargs.get("factory", sqlite3.Connection), sqlite3.Connection,
+                                               _CheckedConnection)
+        return original(*args, **kwargs)
+
+    connect._wiqa = True  # type: ignore[attr-defined]
+    sqlite3.connect = connect  # type: ignore[assignment]
+    sqlite3.dbapi2.connect = connect  # type: ignore[attr-defined]
+    return ["sqlite3.connect"]
+
+
+def _install_aiosqlite() -> list[str]:
+    try:
+        from aiosqlite.core import Connection
+    except ImportError:
+        return []
+    original = Connection._execute
+    if getattr(original, "_wiqa", False):
+        return []
+
+    @functools.wraps(original)
+    async def _execute(self: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if context.current() is None:
+            return await original(self, fn, *args, **kwargs)
+        return await original(self, contextvars.copy_context().run, fn, *args, **kwargs)
+
+    _execute._wiqa = True  # type: ignore[attr-defined]
+    Connection._execute = _execute  # type: ignore[method-assign]
+    return ["aiosqlite.Connection"]
+
+
 def install() -> list[str]:
-    return _install_psycopg() + _install_psycopg2() + _install_asyncpg() + _install_pymysql()
+    return (_install_psycopg() + _install_psycopg2() + _install_asyncpg() + _install_pymysql() + _install_mysql()
+            + _install_sqlite3() + _install_aiosqlite())

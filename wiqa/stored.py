@@ -13,6 +13,7 @@ Arabic text and lists like "1,2,3" are never kept.
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import re
@@ -58,8 +59,8 @@ def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
         elif isinstance(node, (list, tuple)):  # rows are tuples (DB-API) or Row objects (tuple-like)
             for item in node:
                 walk(item, depth + 1)
-        elif hasattr(node, "_mapping"):  # a SQLAlchemy Row
-            for value in tuple(node):
+        elif hasattr(node, "_mapping") or type(node).__name__ in ("Row", "Record"):
+            for value in tuple(node):  # a SQLAlchemy Row, sqlite3.Row, asyncpg.Record
                 walk(value, depth + 1)
 
     walk(result, 0)
@@ -94,7 +95,11 @@ def watch(original: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(original)
     def rows(*args: Any, **kwargs: Any) -> Any:
         result = original(*args, **kwargs)
-        absorb(context.current(), result)
+        if isinstance(result, asyncio.Future):  # aiomysql answers fetch* with a finished future
+            if result.done() and not result.cancelled() and result.exception() is None:
+                absorb(context.current(), result.result())
+        else:
+            absorb(context.current(), result)
         return result
     rows._wiqa_rows = True  # type: ignore[attr-defined]
     return rows

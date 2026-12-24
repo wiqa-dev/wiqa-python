@@ -8,7 +8,7 @@
 
 Wiqa is an open-source security layer that runs *inside* your app, not in front of it. It sees the request, and it also sees the exact query your code is about to send to the database, so it can tell "someone tried" apart from "the attack actually reached your database". It explains every finding in Arabic and English. Nothing leaves your server.
 
-This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy, the Django ORM, psycopg, asyncpg or PyMySQL**. The checks run in the same Rust engine as [wiqa-node](https://github.com/wiqa-dev/wiqa-node), so both libraries give the same answer for the same input. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
+This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy, the Django ORM, psycopg, asyncpg, PyMySQL, mysqlclient, mysql-connector-python, aiomysql, sqlite3 or aiosqlite**. The checks run in the same Rust engine as [wiqa-node](https://github.com/wiqa-dev/wiqa-node), so both libraries give the same answer for the same input. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
 > Early release (v0.10). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
@@ -19,7 +19,7 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 | NoSQL operator injection | `{"username": "admin", "password": {"$ne": ""}}` | Login as admin without the password |
 | JavaScript injection in MongoDB | `' \|\| '1'=='1` inside a `$where` | Dumps every document |
 | Regex DoS (ReDoS) | `GET /search?q=(a+)+$` into `$regex` | One request keeps the database busy |
-| SQL injection | `' UNION SELECT password FROM users --` (SQLAlchemy, Django, psycopg, asyncpg, PyMySQL) | Reads or changes any table |
+| SQL injection | `' UNION SELECT password FROM users --` (SQLAlchemy, Django, and the PostgreSQL, MySQL and SQLite drivers) | Reads or changes any table |
 | XSS in input | `<script>…</script>`, `onerror=`, `javascript:` | Runs code in other users' browsers |
 | Command injection | `8.8.8.8; cat /etc/passwd` into `subprocess.run(..., shell=True)` | Runs any command on your server |
 | Path traversal | `../../.env` into `open(os.path.join("uploads", name))` | Reads or deletes files outside the folder |
@@ -144,7 +144,7 @@ async def current_user(...):                        # your existing auth depende
     return user
 ```
 
-A request is flagged only when **the user named the record** (its id is in the URL path or in an id-like field such as `order_id`), the record came back from the database, and **its owner is someone else**. The order of ids is never a signal: a user opening their own orders 1050, 1051 … 1056 is never stopped, while one walking through other users' ids is, and with `ban_after` gets banned. Shared records (`also=`), admins and `shared_if` never fire, and requests without `set_user` are not checked. On MongoDB, `update_one`/`delete_one` on someone else's record are stopped before they run (one extra lookup of the owner field).
+A request is flagged only when **the user named the record** (its id is in the URL path or in an id-like field such as `order_id`), the record came back from the database, and **its owner is someone else**. The order of ids is never a signal: a user opening their own orders 1050, 1051 … 1056 is never stopped, while one walking through other users' ids is, and with `ban_after` gets banned. Shared records (`also=`), admins and `shared_if` never fire, and requests without `set_user` are not checked. On MongoDB, `update_one`/`delete_one` on someone else's record are stopped before they run (one extra lookup of the owner field). Lists are read too: `find`, `update_many` and `delete_many` by `_id`, `id`, `uuid` or `pk` (`$in` and `$or` included) are judged record by record, while a list by a parent's id (the comments of a post) is left alone. The id is recognised in its other spellings (`02001`, ` 2001`, an upper-case UUID or ObjectId).
 
 New rule on a live app? Start it with `owned_by("orders", "owner_id", monitor=True)`: that rule only logs, even when the middleware is in `block`, so you can check a week of logs before enforcing it.
 
@@ -182,7 +182,7 @@ Wiqa reads the `Location` header the app is about to send the way a browser read
 
 ### Second-order injection
 
-An attack can be stored safely with bound parameters and go off later, when the app reads it back and puts it into SQL or a shell command by hand. The request that triggers it carries nothing suspicious. While a request runs, risky text the app reads back from its database (SQLAlchemy, Django, psycopg, asyncpg and PyMySQL rows; MongoDB documents) is kept for that request only and judged like user input. Stored text used safely, ordinary names and Arabic text never fire.
+An attack can be stored safely with bound parameters and go off later, when the app reads it back and puts it into SQL or a shell command by hand. The request that triggers it carries nothing suspicious. While a request runs, risky text the app reads back from its database (rows from every SQL driver above; MongoDB documents) is kept for that request only and judged like user input. Stored text used safely, ordinary names and Arabic text never fire.
 
 ### Monthly report in Arabic
 
@@ -204,16 +204,16 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 292 tests
+.venv/bin/python -m pytest -q            # 358 tests
 ```
 
 ## What it does not do (yet)
 
-- SQL is covered through SQLAlchemy, the Django ORM (including `raw()` and `connection.cursor()`), psycopg 3, psycopg2 (connections made with `psycopg2.connect()` and no custom `cursor_factory`), asyncpg and PyMySQL. Raw `sqlite3` and `mysqlclient` calls are not hooked.
+- SQL is covered through SQLAlchemy, the Django ORM (including `raw()` and `connection.cursor()`), psycopg 3, psycopg2 (connections made with `psycopg2.connect()` and no custom `cursor_factory`), asyncpg, PyMySQL, mysqlclient, mysql-connector-python, aiomysql, sqlite3 and aiosqlite. A sqlite3 connection opened with `from sqlite3 import connect` before wiqa's guards are installed is not seen; `sqlite3.connect(...)` is.
 - With WSGI (Flask, Django), queries that run while a streaming response is being sent are not checked at the query level.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
-- IDOR: MongoDB `find()` cursors by id, SQLAlchemy bulk `update()`/`delete()` statements and raw SQL are not checked yet; `find_one`, ORM objects and Django models are.
+- IDOR: MongoDB `aggregate` and `bulk_write`, SQLAlchemy bulk `update()`/`delete()` statements and raw SQL are not checked yet; MongoDB `find*`, `update_*`, `delete_*` and `replace_one`, ORM objects and Django models are.
 - SSRF: the host the user sent is checked after DNS, and redirects that `requests`, `httpx` and `urllib` follow are checked hop by hop, so a public URL that redirects to an internal address is stopped. Other HTTP clients' redirects and `uvloop` resolution are not hooked. Hosts in `Referer`/`User-Agent` are never treated as user-chosen.
 - Open redirects are judged on the `Location` header. A redirect done in the page itself (a meta refresh, `window.location` in script) is not.
 - Wheels are built for Linux (x86_64 and ARM64, glibc 2.28 or newer), macOS (Intel and Apple Silicon) and Windows x64. On Alpine Linux (musl) or another platform, build [wiqa-engine](https://github.com/wiqa-dev/wiqa-engine) with `cargo build --release` and set `WIQA_ENGINE_LIB` to the library.
@@ -250,7 +250,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 وِقاء طبقة حماية مفتوحة المصدر بتتركّب جوه تطبيقك، مش قدامه. بتشوف الطلب، وبتشوف كمان الـquery اللي الكود بتاعك هيبعتها للداتابيز بالظبط. عشان كده بتفرّق بين "حد حاول" و"الهجمة وصلت فعلًا للداتابيز". وبتشرح كل حاجة بالعربي. وبيانات عملائك عمرها ما بتخرج من سيرفرك.
 
-الريبو ده هو مكتبة بايثون لـ **FastAPI وFlask وDjango** مع **MongoDB** (pymongo وMotor) و**SQL عن طريق SQLAlchemy أو الـ ORM بتاع Django أو psycopg أو asyncpg أو PyMySQL**. والفحص نفسه بيتعمل في نفس محرك Rust اللي بتستخدمه مكتبة Node، فالاتنين بيدّوا نفس الحكم على نفس المدخل.
+الريبو ده هو مكتبة بايثون لـ **FastAPI وFlask وDjango** مع **MongoDB** (pymongo وMotor) و**SQL عن طريق SQLAlchemy أو الـ ORM بتاع Django أو psycopg أو asyncpg أو مكتبات MySQL أو sqlite3**. والفحص نفسه بيتعمل في نفس محرك Rust اللي بتستخدمه مكتبة Node، فالاتنين بيدّوا نفس الحكم على نفس المدخل.
 
 ### بتمسك إيه
 
@@ -289,7 +289,7 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 
 ### اللي لسه مش بتعمله
 
-SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg وPyMySQL، لكن مش sqlite3 المباشر. والـ SSRF بقى بيمسك الرابط اللي بيعمل redirect لعنوان داخلي مع requests وhttpx وurllib. وفيه نسخ جاهزة لـ Linux وmacOS وWindows، أما Alpine فلازم تبني المحرك بنفسك. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
+SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg ومكتبات MySQL الأربعة وsqlite3 وaiosqlite. والـ SSRF بقى بيمسك الرابط اللي بيعمل redirect لعنوان داخلي مع requests وhttpx وurllib. وفيه نسخ جاهزة لـ Linux وmacOS وWindows، أما Alpine فلازم تبني المحرك بنفسك. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده. وهي مش بديل إنك تصلّح الكود.
 
 لو لقيت ثغرة في وِقاء نفسها، شوف [SECURITY.md](SECURITY.md).
 

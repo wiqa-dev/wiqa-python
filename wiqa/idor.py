@@ -12,9 +12,11 @@ never fire. Requests where set_user was not called (anonymous endpoints) are not
 Repeated IDOR findings count as attacks, so ban_after bans a client walking through other users' ids,
 while a client walking through their own never collects a single strike.
 
-Covered: MongoDB (find_one, find_one_and_*, update_one, replace_one, delete_one, and any query that
+Covered: MongoDB (find, find_one, find_one_and_*, update_*, replace_one, delete_*, and any query that
 filters on another user's owner value), SQLAlchemy ORM objects (load event) and Django models
-(post_init). Writes on MongoDB are checked before they run, with one extra lookup of the owner field.
+(post_init). Writes on MongoDB are checked before they run, with one extra lookup of the owner field; a
+read whose projection leaves the owner out gets the same lookup. Not covered: aggregate and bulk_write,
+and bulk update()/delete() or .values() in SQLAlchemy and Django, which load no objects.
 """
 from __future__ import annotations
 
@@ -30,6 +32,9 @@ ID_KEY = re.compile(r"(^|[_\-.])(?i:id|ids|pk|uuid|uid)$|[a-z](Id|Ids|ID|IDs|Uui
 MONGO_WRITE_ONE = ("update_one", "replace_one", "delete_one",
                    "find_one_and_update", "find_one_and_replace", "find_one_and_delete")
 MONGO_READ_ONE = ("find_one",)
+MONGO_READ_MANY = ("find",)
+MONGO_MANY = ("find", "update_many", "delete_many")
+RECORD_KEYS = ("_id", "id", "uuid", "pk")
 
 
 @dataclass(frozen=True)
@@ -138,17 +143,41 @@ def _filter_fields(spec: Any) -> list[tuple[str, Any]]:
     return pairs
 
 
+def _or_fields(spec: Any) -> list[tuple[str, Any]]:
+    """The fields inside $or, also under $and: any of them may be how the user named the record."""
+    if not isinstance(spec, dict):
+        return []
+    pairs: list[tuple[str, Any]] = []
+    branches, groups = spec.get("$or"), spec.get("$and")
+    for part in branches if isinstance(branches, (list, tuple)) else ():
+        pairs += _filter_fields(part) + _or_fields(part)
+    for part in groups if isinstance(groups, (list, tuple)) else ():
+        pairs += _or_fields(part)
+    return pairs
+
+
+def _values(raw: Any) -> list[Any]:
+    listed = raw.get("$in") if isinstance(raw, dict) else None
+    return list(listed) if isinstance(listed, (list, tuple, set)) else [raw]
+
+
 @dataclass
 class MongoPlan:
     rule: Rule
     location: str
-    named: bool
-    lookup: bool  # write that needs the owner fetched before it runs
+    many: bool  # a call that touches many records
+    lookup: bool  # write that needs the owners fetched before it runs
     inspect_result: bool  # read whose returned document is checked
+    keys: tuple[str, ...] = ()  # many: the id fields the user named records with
+    all_named: bool = True  # every id in the filter came from the user
 
 
 def mongo_before(collection: Any, method: str, spec: Any) -> MongoPlan | None:
-    """Checks that need no database access; returns what to do around the call."""
+    """Checks that need no database access; returns what to do around the call.
+
+    For a call that touches many records only the record's own id counts: a list by a parent's id (the
+    comments of a post, the orders of a customer) normally holds other people's records.
+    """
     inputs = context.current()
     if not _checked(inputs):
         return None
@@ -165,22 +194,47 @@ def mongo_before(collection: Any, method: str, spec: Any) -> MongoPlan | None:
         if is_named(owner_values, inputs):
             emit(rule, [Finding("idor", location, "other-owner-filter")], inputs)
         return None
-    named = is_named((v for _, v in fields), inputs)
-    if not named:
+    either = _or_fields(spec)
+    # {"$or": [{"owner_id": me}, {"shared_with": me}]}: the app asked the ownership question itself
+    if any(k == rule.field and any(str(v) in inputs.owners for v in _values(raw)) for k, raw in either):
         return None
-    return MongoPlan(rule, location, named, method in MONGO_WRITE_ONE, method in MONGO_READ_ONE)
+    many = method in MONGO_MANY
+    candidates = [(k, raw) for k, raw in fields + either if not many or k in RECORD_KEYS]
+    values = [v for _, raw in candidates for v in _values(raw)]
+    if not is_named(values, inputs):
+        return None
+    return MongoPlan(
+        rule, location, many,
+        lookup=method in MONGO_WRITE_ONE or (many and method not in MONGO_READ_MANY),
+        inspect_result=method in MONGO_READ_ONE,
+        keys=tuple(dict.fromkeys(k for k, _ in candidates)) if many else (),
+        all_named=all(is_named([v], inputs) for v in values),
+    )
+
+
+def _named_record(plan: MongoPlan, doc: dict, inputs: context.RequestInputs) -> bool:
+    """Among many records: did the user name this one? A key the app did not read back counts only when
+    every id in the filter was the user's."""
+    if not plan.many:
+        return True
+    return any(is_named([doc[key]], inputs) if key in doc else plan.all_named for key in plan.keys)
+
+
+def owner_hidden(plan: MongoPlan, doc: Any) -> bool:
+    """True when the app's projection left the owner out, so it has to be fetched to be judged."""
+    return isinstance(doc, dict) and plan.rule.field not in doc
 
 
 def mongo_check_doc(plan: MongoPlan, doc: Any) -> None:
     inputs = context.current()
     if not _checked(inputs) or not isinstance(doc, dict):
         return
-    emit(plan.rule, check_record(plan.rule, doc.get(plan.rule.field), doc, plan.named, inputs, plan.location),
-         inputs)
+    emit(plan.rule, check_record(plan.rule, doc.get(plan.rule.field), doc, _named_record(plan, doc, inputs), inputs,
+                                 plan.location), inputs)
 
 
 def mongo_projection(plan: MongoPlan) -> dict[str, int] | None:
-    return None if plan.rule.shared_if is not None else {plan.rule.field: 1}
+    return None if plan.rule.shared_if is not None else dict.fromkeys((plan.rule.field, *plan.keys), 1)
 
 
 # ---------- SQLAlchemy ----------

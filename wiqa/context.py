@@ -164,7 +164,7 @@ def collect(
         add(key)
         add(value)
         if _is_id_key(key) and value:
-            ids.add(value)
+            ids.update(id_spellings(value))
         if value and _is_secret_key(key):
             inputs.secrets.append(value)
         operator = _bracket_operator(key)
@@ -182,7 +182,7 @@ def collect(
         add(unquote(segment))
         add(segment)
         if segment:
-            ids.add(unquote(segment))
+            ids.update(id_spellings(unquote(segment)))
     for name, value in headers:
         name = name.lower()
         text = value.decode("latin-1")
@@ -251,6 +251,29 @@ def _is_id_key(key: str) -> bool:
     return bool(ID_KEY.search(key.split("[")[0]))
 
 
+_HEX_ID = re.compile(r"\{?[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}\}?|[0-9a-f]{24}", re.IGNORECASE)
+_WHOLE_NUMBER = re.compile(r"[+-]?[\d_]{1,40}(?:\.0*)?")
+
+
+def id_spellings(sent: str) -> set[str]:
+    """The same record written another way: " 02001", "+2001", "2_001", Arabic digits (int() reads them all),
+    "2001.0" (pydantic does), an upper-case ObjectId, a UUID in capitals, in braces or without hyphens."""
+    text = sent.strip()
+    spellings = {sent, text}
+    if _WHOLE_NUMBER.fullmatch(text):
+        try:
+            spellings.add(str(int(text.split(".")[0])))
+        except ValueError:  # "_1", "1__2": int() refuses them too
+            pass
+    if _HEX_ID.fullmatch(text):
+        plain = text.strip("{}").lower()
+        spellings.add(plain)
+        digits = plain.replace("-", "")
+        if len(digits) == 32:
+            spellings.add("-".join((digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:])))
+    return spellings
+
+
 def _collect_ids(node: Any, ids: set[str], under_id_key: bool, depth: int) -> None:
     """Values of id-like JSON fields ({"order_id": 1053}, {"ids": ["a", "b"]}), numbers included."""
     if depth > MAX_DEPTH:
@@ -261,8 +284,8 @@ def _collect_ids(node: Any, ids: set[str], under_id_key: bool, depth: int) -> No
     elif isinstance(node, list):
         for item in node:
             _collect_ids(item, ids, under_id_key, depth + 1)
-    elif under_id_key and isinstance(node, (str, int)) and not isinstance(node, bool):
-        ids.add(str(node))
+    elif under_id_key and isinstance(node, (str, int, float)) and not isinstance(node, bool):
+        ids.update(id_spellings(str(node)))
 
 
 def _bracket_operator(key: str) -> str | None:
