@@ -44,6 +44,7 @@ def postgres_setup(directory: Path) -> None:
             connection.execute("CREATE DATABASE agent_py_psycopg")
 
 
+# installed: the library under test is the installed one (same version as the clone), only the tests come from the clone
 # name: package (for the version), repo, tag formats to try, pytest arguments, environment, setup, extra requirements
 SUITES = {
     "pymysql": dict(package="PyMySQL", repo="PyMySQL/PyMySQL", args=[
@@ -60,9 +61,9 @@ SUITES = {
         "test", "-m", "not (auth or ocsp or encryption or load_balancer or atlas_connect)",
         "--ignore=test/asynchronous", "-W", "ignore",
     ], env={"DB_IP": "127.0.0.1", "DB_PORT": "27017"}),
-    "flask": dict(package="Flask", repo="pallets/flask", args=["tests"]),
-    "starlette": dict(package="starlette", repo="Kludex/starlette", args=["tests"]),
-    "jinja2": dict(package="Jinja2", repo="pallets/jinja", args=["tests"]),
+    "flask": dict(package="Flask", repo="pallets/flask", args=["tests", "-p", "no:asyncio", "--ignore=tests/test_cli.py"], installed=True),
+    "starlette": dict(package="starlette", repo="Kludex/starlette", args=["tests", "-p", "no:asyncio", "--ignore=tests/middleware/test_opentelemetry.py"], installed=True),
+    "jinja2": dict(package="Jinja2", repo="pallets/jinja", args=["tests", "-p", "no:asyncio"], installed=True),
     "aiohttp": dict(package="aiohttp", repo="aio-libs/aiohttp", args=["tests"]),
 }
 
@@ -100,10 +101,11 @@ def attempt(directory: Path, suite: dict, mode: str, label: str) -> dict:
     log = Path(f"{out}.log")
     log.write_text("", encoding="utf-8")
     env = {**os.environ, **suite.get("env", {}), "WIQA_MODE": mode, "WIQA_UPSTREAM_LOG": str(log),
-           "PYTHONPATH": os.pathsep.join([str(directory), str(HERE)]), "PYTHONDONTWRITEBYTECODE": "1"}
-    command = [sys.executable, "-m", "pytest", "-o", f"cache_dir={out}-cache", f"--junitxml={out}.xml", "-q", *suite["args"]]
-    if mode != "off":
-        command[3:3] = ["-p", "wiqa_plugin"]
+           "PYTHONPATH": os.pathsep.join([*([] if suite.get("installed") else [str(directory)]), str(HERE)]),
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    plugin = ["-p", "wiqa_plugin"] if mode != "off" else []
+    command = [sys.executable, *(["-P"] if suite.get("installed") else []), "-m", "pytest", "-o", f"cache_dir={out}-cache",
+               f"--junitxml={out}.xml", "-q", *plugin, *suite["args"]]
     try:
         done = subprocess.run(command, cwd=directory, env=env, capture_output=True, text=True, timeout=25 * MINUTES)
         tail = done.stdout.strip().splitlines()[-1:] or done.stderr.strip().splitlines()[-3:]

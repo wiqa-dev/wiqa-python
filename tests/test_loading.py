@@ -182,3 +182,30 @@ def test_nothing_is_judged_outside_a_request_after_any_order():
         print(json.dumps(out, default=str))
     """)
     assert json.loads(python("-c", code)) == {"sql": [[1]], "shell": ["ok", "fine"], "path": True}
+
+
+EXEC_FRAME = '''
+import json, traceback
+from jinja2 import DictLoader, Environment
+env = Environment(loader=DictLoader({"broken.html": "a\\n{{ fail() }}\\n"}))
+
+
+def shown():
+    try:
+        env.get_template("broken.html").render(fail=lambda: 1 / 0)
+    except ZeroDivisionError:
+        text = traceback.format_exc()
+        return "broken.html" in text and "unsafe_guard" not in text
+
+
+before = shown()
+import wiqa
+wiqa.install_guards()
+print(json.dumps([before, shown()]))
+'''
+
+
+@pytest.mark.xfail(strict=True, reason="builtins.exec is a Python function now: its frame is in every traceback, and Jinja "
+                   "(which takes the first frame under its own) loses the template's line. Needs another way to see exec.")
+def test_a_template_error_still_names_the_template_and_no_frame_of_wiqa():
+    assert json.loads(python("-c", EXEC_FRAME)) == [True, True]
