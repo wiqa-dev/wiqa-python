@@ -74,9 +74,29 @@ REQUEST_MARKERS = re.compile(r"[($<:&%]")
 _VALUE_MARKERS = re.compile(r"[(<:&%]")
 
 
+_BATCH_VALUES = 256
+_BATCH_CHARS = 262_144
+
+
 def _batch(events) -> list[Finding]:
-    if not events:
-        return []
+    """The engine reads many values in one call. Not all at once: the path of each is kept until then, and a request
+    can make its paths far longer than itself."""
+    found: list[Finding] = []
+    waiting: list = []
+    chars = 0
+    for event in events:
+        waiting.append(event)
+        if isinstance(event, tuple):
+            chars += len(event[0]) + len(event[1])
+        if len(waiting) >= _BATCH_VALUES or chars >= _BATCH_CHARS:
+            found.extend(_judge(waiting))
+            waiting, chars = [], 0
+    if waiting:
+        found.extend(_judge(waiting))
+    return found
+
+
+def _judge(events) -> list[Finding]:
     values = [event[0] for event in events if isinstance(event, tuple)]
     hits = {}
     if values:
@@ -114,18 +134,21 @@ def _pairs(pairs, prefix):
 
 
 def scan_query(pairs: list[tuple[str, str]]) -> list[Finding]:
-    return _batch(list(_pairs(pairs, "query")))
+    return _batch(_pairs(pairs, "query"))
 
 
 def scan_request(query_pairs, body, form_pairs, safe_query=False, safe_body=False):
-    events = [] if safe_query else list(_pairs(query_pairs, "query"))
-    if body is not None and not isinstance(body, str):
-        state = [0, ""]
-        events.extend(_walk(body, "body", 0, state, safe_body))
-        if state[1]:
-            events.append(Finding("oversized-input", "body", state[1]))
-    events.extend(_pairs(form_pairs, "body"))
-    return _batch(events)
+    def events():
+        if not safe_query:
+            yield from _pairs(query_pairs, "query")
+        if body is not None and not isinstance(body, str):
+            state = [0, ""]
+            yield from _walk(body, "body", 0, state, safe_body)
+            if state[1]:
+                yield Finding("oversized-input", "body", state[1])
+        yield from _pairs(form_pairs, "body")
+    return _batch(events())
+
 
 def is_operator_key(key: str) -> bool:
     return key.startswith("$") and key not in SCHEMA_KEYS
@@ -133,8 +156,7 @@ def is_operator_key(key: str) -> bool:
 
 def scan_json(data: Any, prefix: str = "body") -> list[Finding]:
     state = [0, ""]  # values visited, overflow reason
-    events = list(_walk(data, prefix, 0, state))
-    findings = _batch(events)
+    findings = _batch(_walk(data, prefix, 0, state))
     if state[1]:
         findings.append(Finding("oversized-input", prefix, state[1]))
     return findings
@@ -142,7 +164,7 @@ def scan_json(data: Any, prefix: str = "body") -> list[Finding]:
 
 def scan_form(pairs: list[tuple[str, str]]) -> list[Finding]:
     """application/x-www-form-urlencoded bodies: same checks as the query string, located under body."""
-    return _batch(list(_pairs(pairs, "body")))
+    return _batch(_pairs(pairs, "body"))
 
 
 def _walk(node: Any, path: str, depth: int, state: list, safe: bool = False) -> Iterator[Finding]:

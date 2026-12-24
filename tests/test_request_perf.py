@@ -164,3 +164,73 @@ async def test_asgi_header_snapshot_survives_app_mutation():
 
     await WiqaMiddleware(app)({'type': 'http', 'method': 'GET', 'path': '/',
                                'headers': [(b'x-tenant', b'before')]}, receive, send)
+
+
+def test_threads_of_one_request_never_see_it_half_read():
+    import threading
+    from wiqa import context
+    pairs = [("q", "x' OR 1=1 --"), ("user_id", "42"), ("password", "secret-1"), ("role", "admin")]
+    pairs += [(f"k{i}", f"value {i}") for i in range(300)]
+    names = ("strings", "id_values", "secrets", "own_hosts", "mass_pairs", "mass_fields", "cookies", "stored")
+    whole = context.collect(pairs, None, [], "/a", [("host", "shop.example"), ("cookie", "a=b")])
+    for name in names:
+        for _ in range(20):
+            inputs = context.collect(pairs, None, [], "/a", [("host", "shop.example"), ("cookie", "a=b")], lazy=True)
+            assert type(inputs).__name__ == "_LazyInputs"
+            start, seen = threading.Barrier(4), []
+
+            def read():
+                start.wait()
+                value = getattr(inputs, name)
+                seen.append((id(value), len(value)))
+            threads = [threading.Thread(target=read) for _ in range(4)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            assert set(seen) == {(seen[0][0], len(getattr(whole, name)))}, name
+
+
+def test_a_part_that_failed_to_be_read_fails_again_in_block_mode(monkeypatch):
+    import pytest
+    from wiqa import context
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("broken")
+    for mode in ("block", "monitor"):
+        inputs = context.collect([("q", "hello")], None, [], "/", [], lazy=True)
+        inputs.mode = mode
+        monkeypatch.setattr(context, "_collect_all", broken)
+        for _ in range(2):
+            if mode == "block":
+                with pytest.raises(RuntimeError):
+                    inputs.strings
+            else:
+                assert inputs.strings == []
+        monkeypatch.undo()
+
+
+def test_a_small_body_does_not_take_hundreds_of_megabytes():
+    import tracemalloc
+    from wiqa import detect, middleware
+    body = {"k" * 50_000: ["\":\""] * 4_000}
+    ones = b"[" + b"1," * 400_000 + b"1]"
+    tracemalloc.start()
+    try:
+        detect.scan_json(body)
+        detect.scan_request([], body, [])
+        assert middleware._is_safe_json(ones)
+        assert tracemalloc.get_traced_memory()[1] < 20_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_json_body_is_called_safe_as_one_pattern_would():
+    import random
+    import re
+    from wiqa import middleware
+    whole = re.compile(rb'(?:[^"\\($<&%]|"[A-Za-z0-9 _.,/+\-]*")*\Z')
+    rng = random.Random(5)
+    parts = [b'"', b'"', b":", b"a", b"1", b",", b"{", b"}", b" ", b"<", b"\\", b"\xd9", b'"ab"', b'"a":']
+    for _ in range(20_000):
+        raw = b"".join(rng.choices(parts, k=rng.randint(0, 12)))
+        assert middleware._is_safe_json(raw) == (whole.fullmatch(raw) is not None), raw
+    assert middleware._is_safe_json(b'"a":1,' * 5_000) and not middleware._is_safe_json(b'"a":1,' * 5_000 + b'"a:b"')

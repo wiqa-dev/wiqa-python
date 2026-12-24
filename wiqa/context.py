@@ -15,6 +15,7 @@ import inspect
 import logging
 import json
 import re
+import threading
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote
@@ -393,6 +394,8 @@ class _CollectedField:
         return self.slot.__get__(inputs, owner)
 
     def __set__(self, inputs, value):
+        if not inputs._ready & self.part:
+            inputs._materialize(self.part)  # read later, the request would take the place of what is set here
         self.slot.__set__(inputs, value)
 
 
@@ -400,15 +403,22 @@ _DEFAULTS = {f.name: (f.default, f.default_factory) for f in fields(RequestInput
 
 
 class _LazyInputs(RequestInputs):
-    __slots__ = ("_source", "_ready")
+    """The request, read the first time a check asks for it. Threads of one request share it: a part is announced as
+    ready only once it is whole, or a second query at the same moment would be judged against no user text."""
+    __slots__ = ("_source", "_ready", "_lock")
+
     def __getattr__(self, name):
         default = _DEFAULTS.get(name)
         if default is None:
             raise AttributeError(name)
-        value, factory = default
-        value = factory() if factory is not MISSING else value
-        setattr(self, name, value)
-        return value
+        with self._lock:
+            try:
+                return object.__getattribute__(self, name)  # another thread made it meanwhile
+            except AttributeError:
+                value, factory = default
+                value = factory() if factory is not MISSING else value
+                setattr(self, name, value)
+                return value
 
     strings = _CollectedField("strings", 1)
     operator_values = _CollectedField("operator_values", 1)
@@ -422,45 +432,59 @@ class _LazyInputs(RequestInputs):
     mass_fields = _CollectedField("mass_fields", 32)
 
     def _materialize(self, part) -> None:
-        self._ready |= part
-        query, body, form, path, headers = self._source
-        try:
-            if part == 1:
-                _collect_all(query, body, form, path, headers, text_only=True, inputs=self)
-                self._ready |= 16 | 32
-            elif part == 2:
-                ids = self.id_values
-                for key, value in (*query, *form):
-                    if value and _is_id_key(key):
-                        ids.update(id_spellings(value))
-                _collect_ids(body, ids, False, 0)
-                for segment in path.split("/"):
-                    if segment:
-                        ids.update(id_spellings(unquote(segment)))
-            elif part == 4:
-                self.secrets = [v for k, v in (*query, *form) if v and _is_secret_key(k)]
-                if isinstance(body, dict):
-                    self.secrets.extend(v for k, v in body.items() if isinstance(k, str) and
-                                        isinstance(v, str) and v and _is_secret_key(k))
-            elif part == 16:
-                self.mass_pairs = list(query) + list(form)
-            elif part == 32:
-                self.mass_fields = _mass_fields(body, (*query, *form))
-            else:
-                for name, value in headers:
-                    name = name.lower()
-                    if isinstance(name, str):
-                        name = name.encode("latin-1")
-                    if name == b"host":
-                        text = value if isinstance(value, str) else value.decode("latin-1")
-                        self.own_host = text.rsplit(":", 1)[0].strip("[]").lower()
-                        _own_host(self, text)
-                    elif name == b"x-forwarded-host":
-                        _own_host(self, value if isinstance(value, str) else value.decode("latin-1"))
-        except Exception as error:
-            if self.mode != "monitor":
-                raise
-            fault("context.collect", error)
+        with self._lock:
+            if self._ready & part:
+                return
+            whole = RequestInputs(path=self.path)
+            try:
+                _read_part(part, self._source, whole)
+            except Exception as error:
+                if self.mode != "monitor":
+                    raise
+                fault("context.collect", error)
+            for name in _PARTS[part]:
+                getattr(_LazyInputs, name).slot.__set__(self, getattr(whole, name))
+            self._ready |= part
+
+
+_PARTS = {part: [name for name, field_ in vars(_LazyInputs).items()
+                 if isinstance(field_, _CollectedField) and field_.part == part] for part in (1, 2, 4, 8, 16, 32)}
+
+
+def _read_part(part: int, source, inputs: RequestInputs) -> None:
+    query, body, form, path, headers = source
+    if part == 1:
+        _collect_all(query, body, form, path, headers, text_only=True, inputs=inputs)
+    elif part == 2:
+        ids = inputs.id_values
+        for key, value in (*query, *form):
+            if value and _is_id_key(key):
+                ids.update(id_spellings(value))
+        _collect_ids(body, ids, False, 0)
+        for segment in path.split("/"):
+            if segment:
+                ids.update(id_spellings(unquote(segment)))
+    elif part == 4:
+        inputs.secrets = [v for k, v in (*query, *form) if v and _is_secret_key(k)]
+        if isinstance(body, dict):
+            inputs.secrets.extend(v for k, v in body.items() if isinstance(k, str) and
+                                  isinstance(v, str) and v and _is_secret_key(k))
+    elif part == 16:
+        inputs.mass_pairs = list(query) + list(form)
+    elif part == 32:
+        inputs.mass_fields = _mass_fields(body, (*query, *form))
+    else:
+        for name, value in headers:
+            name = name.lower()
+            if isinstance(name, str):
+                name = name.encode("latin-1")
+            if name == b"host":
+                text = value if isinstance(value, str) else value.decode("latin-1")
+                inputs.own_host = text.rsplit(":", 1)[0].strip("[]").lower()
+                _own_host(inputs, text)
+            elif name == b"x-forwarded-host":
+                _own_host(inputs, value if isinstance(value, str) else value.decode("latin-1"))
+
 
 def collect(query_pairs, body, form_pairs, path, headers, *, lazy=False) -> RequestInputs:
     if not lazy:
@@ -469,6 +493,7 @@ def collect(query_pairs, body, form_pairs, path, headers, *, lazy=False) -> Requ
     snapshot = headers if hasattr(headers, "budget") else tuple(headers.items() if isinstance(headers, dict) else headers)
     source = (query_pairs, body, form_pairs, path, snapshot)
     inputs = _LazyInputs.__new__(_LazyInputs)
+    inputs._lock = threading.RLock()
     inputs._ready = 0
     inputs.path = path
     inputs.mass_body = body

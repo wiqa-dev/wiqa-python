@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import logging
+from collections import deque
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
@@ -308,13 +309,12 @@ class _Replay:
     __slots__ = ("pending", "receive", "form")
 
     def __init__(self, messages, receive, form):
-        self.pending = iter(messages)
+        self.pending = deque(messages)  # each is let go once the app has read it
         self.receive, self.form = receive, form
 
     async def __call__(self):
-        message = next(self.pending, None)
-        if message is not None:
-            return message
+        if self.pending:
+            return self.pending.popleft()
         message = await self.receive()
         if self.form is not None and message["type"] == "http.request":
             self.form.feed(message.get("body", b""), last=not message.get("more_body", False))
@@ -347,7 +347,21 @@ def refuses_big(content_type: str, head: bytes) -> bool:
 
 
 # Quotes are consumed whole. No escape can introduce a marker inside a JSON string.
-_SAFE_JSON = re.compile(rb'(?:[^"\\($<&%]|"[A-Za-z0-9 _.,/+\-]*")*\Z')
+_SAFE_RUN = re.compile(rb'(?:[^"\\($<&%]+|"[A-Za-z0-9 _.,/+\-]*"){0,1000}')
+
+
+def _is_safe_json(raw: bytes) -> bool:
+    """In runs: the regex engine remembers every repetition, which for one big body is hundreds of megabytes."""
+    position = 0
+    while position < len(raw):
+        end = _SAFE_RUN.match(raw, position).end()
+        if end == position:
+            return False
+        position = end
+    return True
+
+
+_MAX_SMALL_QUERY = 2_048
 
 
 _SMALL_QUERY = re.compile(r"(?:[A-Za-z0-9_]{0,7}(?:=[A-Za-z0-9_]{0,7})?&)*[A-Za-z0-9_]{0,7}(?:=[A-Za-z0-9_]{0,7})?\Z")
@@ -358,7 +372,7 @@ class QueryPairs:
 
     def __init__(self, raw):
         self.raw = raw
-        self.small = _SMALL_QUERY.fullmatch(raw) is not None
+        self.small = len(raw) <= _MAX_SMALL_QUERY and _SMALL_QUERY.fullmatch(raw) is not None
         self.safe = self.small or REQUEST_MARKERS.search(raw) is None
         self._pairs = None
 
@@ -382,7 +396,7 @@ def _parse(raw: bytes, is_json: bool, is_form: bool, state=None) -> tuple[Any, l
         return None, parse_pairs(raw.decode("utf-8", errors="replace"))
     if is_json:
         if state is not None:
-            state.safe_body = _SAFE_JSON.fullmatch(raw) is not None
+            state.safe_body = _is_safe_json(raw)
         try:
             return json.loads(raw), []
         except (ValueError, UnicodeDecodeError, RecursionError):
