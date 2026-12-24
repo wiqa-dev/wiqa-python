@@ -217,12 +217,13 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 570 tests
+.venv/bin/python -m pytest -q            # 574 tests
 ```
 
 ## What it does not do (yet)
 
 - SQL is covered through SQLAlchemy, the Django ORM (including `raw()` and `connection.cursor()`), psycopg 3, psycopg2, asyncpg, PyMySQL, mysqlclient, mysql-connector-python, aiomysql, sqlite3 and aiosqlite. Other drivers are not.
+- A `sqlite3` or `psycopg2` connection opened before `import wiqa` is not checked. The log says so, except in an app that also uses SQLAlchemy or Django. Keep `import wiqa` above the line that connects.
 - With WSGI (Flask, Django), an answer sent as a generator is guarded while it is made. A refusal after its first piece was sent stops the query, but the status is already on its way, so the visitor gets a cut answer instead of a 403.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
@@ -305,6 +306,8 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 ولو عايز تحظر اللي بيكرر الهجوم: `ban_after=5, ban_minutes=15`. ولو السيرفر ورا Cloudflare أو nginx لازم تحط `client_ip_header="cf-connecting-ip"` (أو `x-real-ip`، ولو `x-forwarded-for` بيتقري من اليمين)، وإلا كل الناس هتبان جاية من نفس العنوان. في `monitor` مفيش حظر، بس اللوج بيقولك `would-ban`.
 
 ### اللي لسه مش بتعمله
+
+اتصال `sqlite3` أو `psycopg2` مفتوح قبل سطر `import wiqa` مش بيتفحص، واللوج بيقولك. خلّي `import wiqa` فوق السطر اللي بيفتح الاتصال.
 
 SQL عن طريق SQLAlchemy والـ ORM بتاع Django وpsycopg وasyncpg ومكتبات MySQL الأربعة وsqlite3 وaiosqlite. والـ SSRF بقى بيمسك الرابط اللي بيعمل redirect لعنوان داخلي مع requests وhttpx وurllib. وفيه نسخ جاهزة لـ Linux وmacOS وWindows، أما Alpine فلازم تبني المحرك بنفسك. الـXSS بيتمسك في المدخل، مش في عرض الصفحة. الحظر في الذاكرة ولكل process لوحده، إلا لو حددت `bans_file` فبيفضل بعد الـ restart ويمشي على كل الـ processes. وهي مش بديل إنك تصلّح الكود.
 

@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import secrets
+import sys
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
@@ -41,10 +42,13 @@ def install_guards() -> list[str]:
     """Patch the database layers that are installed. Idempotent; returns what was newly patched."""
     from . import command_guard, django_guard, driver_guard, path_guard, ssrf_guard, template_guard, unsafe_guard  # local: heavy
 
+    own_level = "sqlalchemy" in sys.modules or "django" in sys.modules  # asked first: the hooks import them too
     done = (mongo_guard.install() + sql_guard.install() + django_guard.install() + driver_guard.install()
             + command_guard.install() + path_guard.install() + ssrf_guard.install() + unsafe_guard.install()
             + template_guard.install())
     context.rebind()
+    if done and not own_level:  # the first time only
+        driver_guard.warn_of_early_connections()
     return done
 
 
