@@ -206,8 +206,7 @@ def _install_redirects() -> list[str]:
                 follow(resp.url, urljoin(resp.url, location if isinstance(location, str)
                                          else location.decode("latin-1")))
             return location
-        get_redirect_target._wiqa = True  # type: ignore[attr-defined]
-        SessionRedirectMixin.get_redirect_target = get_redirect_target  # type: ignore[method-assign]
+        SessionRedirectMixin.get_redirect_target = context.like(get_redirect_target, original_target)  # type: ignore[method-assign]
         done.append("requests redirects")
     try:
         import httpx
@@ -226,8 +225,7 @@ def _install_redirects() -> list[str]:
                 following = _original(self, request, response)
                 follow(request.url, following.url)
                 return following
-            build._wiqa = True  # type: ignore[attr-defined]
-            cls._build_redirect_request = build  # type: ignore[method-assign]
+            cls._build_redirect_request = context.like(build, original)  # type: ignore[method-assign]
             done.append(f"httpx.{cls.__name__} redirects")
     done += _aiohttp_redirects() + _urllib3_redirects()
     import urllib.request
@@ -238,8 +236,7 @@ def _install_redirects() -> list[str]:
         def redirect_request(self: Any, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> Any:
             follow(req.full_url, newurl)
             return original_redirect(self, req, fp, code, msg, headers, newurl)
-        redirect_request._wiqa = True  # type: ignore[attr-defined]
-        handler.redirect_request = redirect_request  # type: ignore[method-assign]
+        handler.redirect_request = context.like(redirect_request, original_redirect)  # type: ignore[method-assign]
         done.append("urllib redirects")
     return done
 
@@ -259,8 +256,7 @@ def _aiohttp_redirects() -> list[str]:
         if location and 300 <= self.status < 400:
             follow(self.url, urljoin(str(self.url), location))
         return response
-    start._wiqa = True  # type: ignore[attr-defined]
-    ClientResponse.start = start  # type: ignore[method-assign]
+    ClientResponse.start = context.like(start, original)  # type: ignore[method-assign]
     return ["aiohttp redirects"]
 
 
@@ -282,8 +278,7 @@ def _urllib3_redirects() -> list[str]:
             return original(self, method, url, *args, **kwargs)
         finally:
             _local.urllib3 = source
-    urlopen._wiqa = True  # type: ignore[attr-defined]
-    PoolManager.urlopen = urlopen  # type: ignore[method-assign]
+    PoolManager.urlopen = context.like(urlopen, original)  # type: ignore[method-assign]
     return ["urllib3 redirects"]
 
 
@@ -309,8 +304,8 @@ def watch_loop(loop_class: Any) -> list[str]:
                 await getaddrinfo(self, host, port)  # it resolves inside itself, where nobody can look
         return await connect(self, protocol_factory, host, port, *args, **kwargs)
 
-    getaddrinfo._wiqa = True  # type: ignore[attr-defined]
-    loop_class.getaddrinfo, loop_class.create_connection = getaddrinfo, create_connection
+    loop_class.getaddrinfo = context.like(getaddrinfo, resolve)
+    loop_class.create_connection = context.like(create_connection, connect)
     return [f"{loop_class.__module__} getaddrinfo"]
 
 
@@ -325,8 +320,8 @@ def _install_uvloop() -> list[str]:
 def install() -> list[str]:
     if getattr(socket.getaddrinfo, "_wiqa", False):
         return _install_redirects() + _install_uvloop()
-    _getaddrinfo._wiqa = True  # type: ignore[attr-defined]
-    socket.getaddrinfo = _getaddrinfo
-    asyncio.base_events.BaseEventLoop.getaddrinfo = _loop_getaddrinfo  # type: ignore[method-assign]
-    asyncio.base_events.BaseEventLoop.create_connection = _create_connection  # type: ignore[method-assign]
+    socket.getaddrinfo = context.like(_getaddrinfo, _original_getaddrinfo)
+    loop = asyncio.base_events.BaseEventLoop
+    loop.getaddrinfo = context.like(_loop_getaddrinfo, _original_loop_getaddrinfo)  # type: ignore[method-assign]
+    loop.create_connection = context.like(_create_connection, _original_create_connection)  # type: ignore[method-assign]
     return ["socket.getaddrinfo", "asyncio getaddrinfo", "asyncio create_connection"] + _install_redirects() + _install_uvloop()

@@ -168,6 +168,17 @@ def harmless(empty: Callable[[], Any] = lambda: None) -> Callable[[Callable[...,
     return wrap
 
 
+def like(wrapper: Callable[..., Any], original: Any, home: str | None = None) -> Callable[..., Any]:
+    """Marks the wrapper as ours and gives it the name, docs, module and signature of what it replaces: pickle finds a
+    function by its module and name (multiprocessing sends os.remove that way), and inspect reads its signature.
+    home: the module the function is looked up in, when that is not the one it says it comes from (os.remove says nt)."""
+    functools.update_wrapper(wrapper, original)
+    if home:
+        wrapper.__module__ = home
+    wrapper._wiqa = True  # type: ignore[attr-defined]
+    return wrapper
+
+
 def activate(inputs: RequestInputs) -> contextvars.Token:
     return _current.set(inputs)
 

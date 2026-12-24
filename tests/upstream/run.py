@@ -53,8 +53,8 @@ SUITES = {
         "--deselect", "pymysql/tests/test_issues.py::TestGitHubIssues::test_issue_17",
     ], setup=mysql_setup),
     "psycopg": dict(package="psycopg", repo="psycopg/psycopg", args=[
-        "tests", "-m", "not slow and not timing and not gc and not flakey", "-p", "no:randomly",
-        "-W", "ignore", "--no-header",
+        "tests", "-m", "not slow and not timing and not gc", "-p", "no:randomly", "-p", "no:asyncio",
+        "--ignore=tests/crdb", "--ignore=tests/pool", "--ignore=tests/pq", "-x", "--maxfail=1000",
     ], env={"PSYCOPG_TEST_DSN": PG_DSN, "PSYCOPG_IMPL": "binary"}, setup=postgres_setup),
     "pymongo": dict(package="pymongo", repo="mongodb/mongo-python-driver", args=[
         "test", "-m", "not (auth or ocsp or encryption or load_balancer or atlas_connect)",
@@ -63,7 +63,7 @@ SUITES = {
     "flask": dict(package="Flask", repo="pallets/flask", args=["tests"]),
     "starlette": dict(package="starlette", repo="Kludex/starlette", args=["tests"]),
     "jinja2": dict(package="Jinja2", repo="pallets/jinja", args=["tests"]),
-    "aiohttp": dict(package="aiohttp", repo="aio-libs/aiohttp", args=["tests", "-p", "no:cacheprovider"]),
+    "aiohttp": dict(package="aiohttp", repo="aio-libs/aiohttp", args=["tests"]),
 }
 
 
@@ -101,7 +101,7 @@ def attempt(directory: Path, suite: dict, mode: str, label: str) -> dict:
     log.write_text("", encoding="utf-8")
     env = {**os.environ, **suite.get("env", {}), "WIQA_MODE": mode, "WIQA_UPSTREAM_LOG": str(log),
            "PYTHONPATH": os.pathsep.join([str(directory), str(HERE)]), "PYTHONDONTWRITEBYTECODE": "1"}
-    command = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", f"--junitxml={out}.xml", "-q", *suite["args"]]
+    command = [sys.executable, "-m", "pytest", "-o", f"cache_dir={out}-cache", f"--junitxml={out}.xml", "-q", *suite["args"]]
     if mode != "off":
         command[3:3] = ["-p", "wiqa_plugin"]
     try:
