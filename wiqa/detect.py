@@ -12,7 +12,6 @@ SQL injection is checked at query level (sql_guard), where it can be judged with
 """
 from __future__ import annotations
 
-import html
 import re
 from dataclasses import dataclass
 from typing import Any, Iterator
@@ -30,19 +29,6 @@ SCHEMA_KEYS = frozenset({"$schema", "$ref", "$id", "$anchor", "$defs", "$comment
 # OData (?$top=10): a name in the address, whose value is text. In a JSON body $filter is a MongoDB expression.
 ODATA_KEYS = frozenset({"$filter", "$select", "$top", "$skip", "$orderby", "$count", "$expand", "$format", "$search"})
 
-# A group that contains a quantifier and is itself quantified: (a+)+, (\w*)*, (.+){2,}
-_NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,?\d*\})")
-# A quantified group with alternation: (a|aa)+
-_ALTERNATION_QUANTIFIED = re.compile(r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*[+*]")
-# A quantifier that closes a group which is itself quantified, at any nesting depth: ((ab)*)+
-_QUANTIFIED_CLOSE = re.compile(r"[+*}]\s*\)\s*(?:[+*]|\{\d+,?\d*\})")
-_XSS = re.compile(
-    r"""<\s*/?\s*(?:script|iframe|frame|frameset|object|embed|applet|base|meta)\b
-    |<\s*[a-z][^>]*?[\s/"'](on[a-z]{3,})\s*=
-    |(?:^|[=("'`]\s*)\s*(?:java|vb)script\s*:(?=\S)
-    |\bdata\s*:\s*text/html""",
-    re.IGNORECASE | re.VERBOSE,
-)
 # Bracket syntax some frameworks turn into nested dicts: password[$ne]=x
 _BRACKET_OPERATOR = re.compile(r"\[\s*(\$[A-Za-z]+)\s*\]")
 

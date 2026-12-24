@@ -18,6 +18,7 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 - XML external entities in every way `lxml` reads a document, piece by piece too.
 - Ready wheels for Alpine Linux.
 - Fewer ordinary requests refused: checked lists of numbers or columns in SQL (`?ids=1,2,3`, `?sort=price,name`), typed JSON (`{"$oid": ...}`), OData (`?$top=10`), and a sentence that quotes a local URL.
+- A very long text inside an `INSERT` or `UPDATE` no longer slows the check down, and a privileged field such as `role` is seen behind a function or a cast.
 - A refusal inside an async client (`httpx.AsyncClient`) answers 403, not 500.
 - The log says so when `owned_by` is set and `set_user` is never called.
 
@@ -228,7 +229,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 653 tests
+.venv/bin/python -m pytest -q            # 708 tests
 ```
 
 ## What it does not do (yet)
