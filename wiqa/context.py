@@ -15,7 +15,7 @@ import inspect
 import logging
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote
 
@@ -41,8 +41,12 @@ class WiqaBlocked(Exception):
         self.finding = finding
 
 
-@dataclass
-class RequestInputs:
+class _Extensions:
+    __slots__ = ("__dict__",)
+
+
+@dataclass(slots=True)
+class RequestInputs(_Extensions):
     strings: list[str] = field(default_factory=list)
     operator_values: list[dict] = field(default_factory=list)
     mode: str = "monitor"
@@ -176,58 +180,69 @@ def deactivate(token: contextvars.Token) -> None:
     _current.reset(token)
 
 
-def collect(
-    query_pairs: Iterable[tuple[str, str]],
-    body: Any,
-    form_pairs: Iterable[tuple[str, str]],
-    path: str,
-    headers: Iterable[tuple[bytes, bytes]],
-) -> RequestInputs:
-    inputs = RequestInputs(path=path)
-    strings: dict[str, None] = {}  # insertion-ordered set
-    ids = inputs.id_values
-    total = [0]
+class _TextCollector:
+    __slots__ = ("inputs", "strings", "total")
 
-    def keep(value: str) -> None:
-        if not value or value in strings:
-            return
-        total[0] += len(value)
-        if total[0] > MAX_TOTAL_CHARS:
-            inputs.overflow = "too-much-text"
-            return
-        strings[value] = None
+    def __init__(self, inputs):
+        self.inputs = inputs
+        self.strings = {}
+        self.total = 0
 
-    def add(value: str, depth: int = 0) -> None:
+    def keep(self, value: str) -> None:
+        if not value or value in self.strings:
+            return
+        self.total += len(value)
+        if self.total > MAX_TOTAL_CHARS:
+            self.inputs.overflow = "too-much-text"
+            return
+        self.strings[value] = None
+
+    def add(self, value: str, depth: int = 0) -> None:
         if not isinstance(value, str) or not value:
             return
-        keep(value)
+        self.keep(value)
         # apps often tidy a value before use: " x' OR 1=1-- ".strip(), or email.lower()
         trimmed = value.strip()
         if trimmed != value:
-            keep(trimmed)
+            self.keep(trimmed)
         lower = value.lower()
         if lower != value:
-            keep(lower)
+            self.keep(lower)
         # a base64 value (a pagination cursor, a token) is read decoded as well
         if len(trimmed) >= 8 and _BASE64.match(trimmed):
             decoded = _b64(trimmed)
             if decoded and not _NOT_TEXT.search(decoded):
-                add(decoded, depth + 1)
+                self.add(decoded, depth + 1)
         # JSON sent inside a value (?filter={"name": ...}, a text body the app json.loads) is read too
         if trimmed[:1] in ("{", "[") and depth < 4:
             try:
                 parsed = json.loads(trimmed)
             except ValueError:
                 return
-            _walk(parsed, add, inputs, depth + 1)
+            _walk(parsed, self.add, self.inputs, depth + 1)
 
+
+
+def _collect_all(
+    query_pairs: Iterable[tuple[str, str]],
+    body: Any,
+    form_pairs: Iterable[tuple[str, str]],
+    path: str,
+    headers: Iterable[tuple[bytes, bytes]],
+    *, text_only: bool = False, inputs=None,
+) -> RequestInputs:
+    if inputs is None:
+        inputs = RequestInputs(path=path)
+    collector = _TextCollector(inputs)
+    add = collector.add
+    ids = inputs.id_values if not text_only else None
     pairs = list(query_pairs) + list(form_pairs)
     for key, value in pairs:
         add(key)
         add(value)
-        if _is_id_key(key) and value:
+        if not text_only and _is_id_key(key) and value:
             ids.update(id_spellings(value))
-        if value and _is_secret_key(key):
+        if not text_only and value and _is_secret_key(key):
             inputs.secrets.append(value)
         operator = _bracket_operator(key)
         if operator:
@@ -236,25 +251,28 @@ def collect(
         add(body)
     else:
         _walk(body, add, inputs, 0)
-    _collect_ids(body, ids, False, 0)
-    if isinstance(body, dict):
+    if not text_only:
+        _collect_ids(body, ids, False, 0)
+    if not text_only and isinstance(body, dict):
         inputs.secrets.extend(v for k, v in body.items() if isinstance(k, str) and isinstance(v, str) and v
                               and _is_secret_key(k))
     for segment in path.split("/"):
         add(unquote(segment))
         add(segment)
-        if segment:
+        if segment and not text_only:
             ids.update(id_spellings(unquote(segment)))
     for name, value in headers:
         name = name.lower()
-        text = value.decode("latin-1")
+        if isinstance(name, str):
+            name = name.encode("latin-1")
+        text = value if isinstance(value, str) else value.decode("latin-1")
         if name in TRACKED_HEADERS:
             add(text)
             inputs.header_values.add(text)
-        elif name == b"host":
+        elif name == b"host" and not text_only:
             inputs.own_host = text.rsplit(":", 1)[0].strip("[]").lower()
             _own_host(inputs, text)
-        elif name == b"x-forwarded-host":
+        elif name == b"x-forwarded-host" and not text_only:
             _own_host(inputs, text)
         elif name == b"cookie":
             for cookie in _cookie_values(text):
@@ -266,13 +284,165 @@ def collect(
             add(text)
             inputs.header_values.add(text)
 
-    inputs.strings = list(strings)
+    inputs.strings = list(collector.strings)
     inputs.mass_body = body
     inputs.mass_pairs = pairs
     return inputs
 
 
+
+class _CollectedField:
+    __slots__ = ("slot", "part")
+
+    def __init__(self, name, part):
+        self.slot = getattr(RequestInputs, name)
+        self.part = part
+
+    def __get__(self, inputs, owner=None):
+        if inputs is None:
+            return self
+        if not inputs._ready & self.part:
+            inputs._materialize(self.part)
+        return self.slot.__get__(inputs, owner)
+
+    def __set__(self, inputs, value):
+        self.slot.__set__(inputs, value)
+
+
+_DEFAULTS = {f.name: (f.default, f.default_factory) for f in fields(RequestInputs)}
+
+
+class _LazyInputs(RequestInputs):
+    __slots__ = ("_source", "_ready")
+    def __getattr__(self, name):
+        default = _DEFAULTS.get(name)
+        if default is None:
+            raise AttributeError(name)
+        value, factory = default
+        value = factory() if factory is not MISSING else value
+        setattr(self, name, value)
+        return value
+
+    strings = _CollectedField("strings", 1)
+    operator_values = _CollectedField("operator_values", 1)
+    cookies = _CollectedField("cookies", 1)
+    header_values = _CollectedField("header_values", 1)
+    id_values = _CollectedField("id_values", 2)
+    secrets = _CollectedField("secrets", 4)
+    own_host = _CollectedField("own_host", 8)
+    own_hosts = _CollectedField("own_hosts", 8)
+    mass_pairs = _CollectedField("mass_pairs", 16)
+
+    def _materialize(self, part) -> None:
+        self._ready |= part
+        query, body, form, path, headers = self._source
+        try:
+            if part == 1:
+                _collect_all(query, body, form, path, headers, text_only=True, inputs=self)
+                self._ready |= 16
+            elif part == 2:
+                ids = self.id_values
+                for key, value in (*query, *form):
+                    if value and _is_id_key(key):
+                        ids.update(id_spellings(value))
+                _collect_ids(body, ids, False, 0)
+                for segment in path.split("/"):
+                    if segment:
+                        ids.update(id_spellings(unquote(segment)))
+            elif part == 4:
+                self.secrets = [v for k, v in (*query, *form) if v and _is_secret_key(k)]
+                if isinstance(body, dict):
+                    self.secrets.extend(v for k, v in body.items() if isinstance(k, str) and
+                                        isinstance(v, str) and v and _is_secret_key(k))
+            elif part == 16:
+                self.mass_pairs = list(query) + list(form)
+            else:
+                for name, value in headers:
+                    name = name.lower()
+                    if isinstance(name, str):
+                        name = name.encode("latin-1")
+                    if name == b"host":
+                        text = value if isinstance(value, str) else value.decode("latin-1")
+                        self.own_host = text.rsplit(":", 1)[0].strip("[]").lower()
+                        _own_host(self, text)
+                    elif name == b"x-forwarded-host":
+                        _own_host(self, value if isinstance(value, str) else value.decode("latin-1"))
+        except Exception as error:
+            if self.mode != "monitor":
+                raise
+            fault("context.collect", error)
+
+def collect(query_pairs, body, form_pairs, path, headers, *, lazy=False) -> RequestInputs:
+    if not lazy:
+        return _collect_all(query_pairs, body, form_pairs, path, headers)
+    # These pairs and the parsed body are private to the middleware. Header lists belong to the app.
+    snapshot = headers if hasattr(headers, "budget") else tuple(headers.items() if isinstance(headers, dict) else headers)
+    source = (query_pairs, body, form_pairs, path, snapshot)
+    inputs = _LazyInputs.__new__(_LazyInputs)
+    inputs._ready = 0
+    inputs.path = path
+    inputs.mass_body = body
+    inputs._source = source
+    # Prove the collection budgets before the app acts. Ordinary text needs no transformations here.
+    if not _within_budget(source):
+        return _collect_all(*source)
+    return inputs
+
+
+def _within_budget(source) -> bool:
+    query, body, form, path, headers = source
+    total = 0
+    operators = 0
+    pending = [(body, 0)] if body is not None else []
+    if getattr(query, "small", False):
+        total = len(query.raw) * 4
+        texts = [v for pair in form for v in pair]
+    else:
+        texts = [v for pair in (*query, *form) for v in pair]
+    if path and path != "/":
+        texts.extend(path.split("/"))
+    # A header may have many cookies. Its length also bounds the split cookie values.
+    for name, value in (headers.budget() if hasattr(headers, "budget") else headers):
+        name = name.lower()
+        if isinstance(name, str):
+            name = name.encode("latin-1")
+        if name == b"cookie":
+            texts.extend(_cookie_values(value if isinstance(value, str) else value.decode("latin-1")))
+        elif name in TRACKED_HEADERS or (name.startswith(b"x-") and
+                not _PROXY_HEADER.match(name.decode("latin-1"))):
+            texts.append(value if isinstance(value, str) else value.decode("latin-1"))
+    while pending:
+        node, depth = pending.pop()
+        if depth > MAX_DEPTH:
+            return False
+        if isinstance(node, dict):
+            operators += sum(str(k).count("$") for k in node)
+            texts.extend(str(k) for k in node)
+            pending.extend((v, depth + 1) for v in node.values())
+        elif isinstance(node, list):
+            pending.extend((v, depth + 1) for v in node)
+        elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
+            texts.append(str(node))
+    for value in texts:
+        # Without nested encodings, raw + stripped + lower is at most four times the text
+        # (lower can expand Unicode). Near a limit, retain the exact deduplicated calculation.
+        total += len(value) * 4
+        if total > MAX_TOTAL_CHARS:
+            return False
+        if "%" in value or ";" in value or value.lstrip()[:1] in ("{", "["):
+            return False
+        operators += value.count("$")
+        trimmed = value.strip()
+        if len(trimmed) >= 8 and len(trimmed.rstrip("=")) % 4 != 1 and _BASE64.fullmatch(trimmed):
+            decoded = _b64(trimmed)
+            if decoded and not _NOT_TEXT.search(decoded):
+                # Nested JSON and base64 can add operators or reach the depth limit.
+                return False
+    return total <= MAX_TOTAL_CHARS and operators < MAX_OPERATOR_VALUES
+
 def _b64(text: str) -> str:
+    if len(text.rstrip("=")) % 4 == 1:
+        return ""
     padded = text + "=" * (-len(text) % 4)
     try:
         raw = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=True)

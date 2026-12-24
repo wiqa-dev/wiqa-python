@@ -30,6 +30,7 @@ _LEAK_PATTERNS = (
         r"\b(sqlalchemy\.exc|pymongo\.errors|psycopg2?\.errors?|asyncpg\.exceptions|django\.db\.utils|"
         r"sqlite3\.(Operational|Integrity)Error|MySQLdb\._exceptions|bson\.errors)\b")),
 )
+_RESPONSE_NAMES = frozenset(("location", "set-cookie", "access-control-allow-origin", "access-control-allow-credentials"))
 _SESSION_COOKIE = re.compile(r"sess|token|auth|jwt|sid|login|remember", re.IGNORECASE)
 
 
@@ -78,26 +79,45 @@ def leak_detail(body: bytes) -> str | None:
 
 def header_warnings(headers: list[tuple[str, str]], https: bool) -> list[tuple[str, str]]:
     """(key, detail) for risky response headers. Keys deduplicate the warning per process."""
-    warnings: list[tuple[str, str]] = []
-    lower = [(k.lower(), v) for k, v in headers]
-    allow_origin = next((v.strip() for k, v in lower if k == "access-control-allow-origin"), None)
-    credentials = any(k == "access-control-allow-credentials" and v.strip().lower() == "true" for k, v in lower)
-    if credentials and allow_origin in ("*", "null"):
-        warnings.append((f"cors-{allow_origin}", f"cors-credentials-{allow_origin}"))
-    for name, value in lower:
-        if name != "set-cookie":
+    return header_facts(headers, https)[1]
+
+
+def header_facts(headers, https, scheme="", request_headers=None):
+    """Only Location, CORS and cookies need response values decoded or parsed."""
+    warnings = []
+    location = None
+    origin = None
+    credentials = False
+    for name, value in headers:
+        name = name.lower()
+        if isinstance(name, bytes):
+            if name not in (b"location", b"set-cookie", b"access-control-allow-origin", b"access-control-allow-credentials"):
+                continue
+            name = name.decode("latin-1")
+            value = value.decode("latin-1")
+        if name not in _RESPONSE_NAMES:
             continue
-        cookie_name = value.split("=", 1)[0].strip()
-        if not _SESSION_COOKIE.search(cookie_name) or "csrf" in cookie_name.lower():
-            continue
-        attributes = {part.strip().split("=", 1)[0].lower() for part in value.split(";")[1:]}
-        if _deleting(value):
-            continue
-        if "httponly" not in attributes:
-            warnings.append((f"cookie-httponly-{cookie_name}", f"cookie-without-httponly:{cookie_name}"))
-        if https and "secure" not in attributes:
-            warnings.append((f"cookie-secure-{cookie_name}", f"cookie-without-secure:{cookie_name}"))
-    return warnings
+        if name == "location":
+            if location is None:
+                location = value
+        elif name == "access-control-allow-origin":
+            if origin is None:
+                origin = value.strip()
+        elif name == "access-control-allow-credentials":
+            credentials = credentials or value.strip().lower() == "true"
+        elif name == "set-cookie":
+            cookie_name = value.split("=", 1)[0].strip()
+            if not _SESSION_COOKIE.search(cookie_name) or "csrf" in cookie_name.lower() or _deleting(value):
+                continue
+            attributes = {part.strip().split("=", 1)[0].lower() for part in value.split(";")[1:]}
+            if "httponly" not in attributes:
+                warnings.append((f"cookie-httponly-{cookie_name}", f"cookie-without-httponly:{cookie_name}"))
+            secure = is_https(scheme, request_headers) if request_headers is not None else https
+            if secure and "secure" not in attributes:
+                warnings.append((f"cookie-secure-{cookie_name}", f"cookie-without-secure:{cookie_name}"))
+    if credentials and origin in ("*", "null"):
+        warnings.insert(0, (f"cors-{origin}", f"cors-credentials-{origin}"))
+    return location, warnings
 
 
 def _deleting(cookie: str) -> bool:

@@ -24,10 +24,10 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
 from . import context
-from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, Engine, install_guards
-from .detect import Finding
+from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, RequestState, Engine, install_guards
+from .detect import Finding, REQUEST_MARKERS
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
-from .response_guard import MAX_INSPECTED_ERROR_BODY, is_https, is_login_attempt, login_account
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_account
 
 Scope = dict[str, Any]
 Message = dict[str, Any]
@@ -88,15 +88,17 @@ class WiqaMiddleware:
         peer = (scope.get("client") or (None,))[0]
         engine.check_proxy_setup(headers, peer)
         ip = engine.client_ip(headers, peer)
-        ref = engine.new_reference()
+        ref = RequestState(engine, path, ip)
 
         seconds_left = engine.ban_seconds_left(ip)
         if seconds_left:
             await _send(send, *engine.banned_response(seconds_left, ref))
             return
 
-        query_pairs = _query_pairs(scope)
-        cross = engine.cross_site_check(scope.get("method", "GET"), headers, path, ip, ref)
+        raw_query = scope.get("query_string", b"").decode("utf-8", errors="replace")
+        query_pairs = QueryPairs(raw_query)
+        safe_query = query_pairs.safe
+        cross = engine.cross_site_check(scope.get("method", "GET"), headers, path, ip, ref) if scope.get("method", "GET").upper() in ("POST", "PUT", "PATCH", "DELETE") else None
         if cross is not None:
             engine.report(cross, path, ip, ref)
             engine.record_attack(ip, path, ref)
@@ -104,15 +106,15 @@ class WiqaMiddleware:
             return
 
         receive, body, form_pairs, form, too_large = await _buffer_body(scope, receive, engine.max_body,
-                                                                        engine.max_upload)
-        login_attempt = is_login_attempt(body, form_pairs)
+                                                                        engine.max_upload, ref)
+        login_attempt = engine.logins.enabled and is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
         locked = engine.login_locked_seconds(ip, path, login_attempt, account)
         if locked:
             await _send(send, *engine.login_locked_response(locked, ref))
             return
 
-        findings = engine.scan_request(query_pairs, body, form_pairs, path) + (form.findings if form else [])
+        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         for finding in findings:
@@ -122,18 +124,13 @@ class WiqaMiddleware:
             await _send(send, *engine.blocked_response(findings[0], ref))
             return
 
-        attacked = bool(findings)
+        ref.attacked = bool(findings)
         inputs: context.RequestInputs | None = None
         token = None
         if engine.guard_queries:
             inputs = engine.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
 
-            def report(finding: Finding) -> None:
-                nonlocal attacked
-                attacked = True
-                engine.report(finding, path, ip, ref)
-
-            oversized = engine.prepare(inputs, report, path, ip, ref)
+            oversized = engine.prepare(inputs, ref.report, path, ip, ref)
             if oversized is not None and engine.mode == "block":
                 engine.record_attack(ip, path, ref)
                 await _send(send, *engine.blocked_response(oversized, ref))
@@ -164,13 +161,16 @@ class WiqaMiddleware:
         finally:
             if token is not None:
                 context.deactivate(token)
-            if attacked:
+            if ref.attacked:
                 engine.record_attack(ip, path, ref)
             if login_attempt and response.status:
                 engine.record_login(ip, path, response.status, ref, account)
 
 
 class _Response:
+    __slots__ = ("_send", "engine", "scope", "headers", "path", "ip", "ref", "inputs",
+                 "status", "started", "replaced", "_held", "_chunks", "_size")
+
     """Wraps the app's send(): replaces swallowed blocks and leaky 5xx pages, notes status and settings."""
 
     def __init__(self, send: Send, engine: Engine, scope: Scope, headers: dict[str, str], path: str,
@@ -201,16 +201,14 @@ class _Response:
             self.replaced = True
             await _send(self._send, *self.engine.blocked_response(self.inputs.blocked, self.ref))
             return
-        raw = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in message.get("headers", [])]
-        location = next((v for k, v in raw if k.lower() == "location"), None)
+        location, warnings = self.engine.response_facts(message.get("headers", ()), self.scope.get("scheme", "http"), self.headers)
         if location is not None and self.inputs is not None and self.engine.redirect_blocked(location, self.inputs):
             self.replaced = True
             await _send(self._send, *self.engine.blocked_response(self.inputs.blocked, self.ref))
             return
         self.status = int(message.get("status", 0))
         self.started = True
-        self.engine.check_settings(raw, is_https(self.scope.get("scheme", "http"), self.headers),
-                                   self.scope.get("app"), self.path)
+        self.engine.check_settings([], False, self.scope.get("app"), self.path, warnings)
         if self.status >= 500:
             self._held = message
             return
@@ -259,7 +257,7 @@ def _content_type(scope: Scope) -> bytes:
     return b""
 
 
-async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
+async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD, state=None,
                        ) -> tuple[Receive, Any, list[tuple[str, str]], FormScan | None, bool]:
     """Read the body once, then hand the app a receive() that replays it.
 
@@ -301,19 +299,26 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
         content_type.decode("latin-1"), b"".join(m.get("body", b"")[:HEAD] for m in messages))
     if size <= limit and not more and not is_multipart:
         raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
-        parsed, form_pairs = _parse(raw, is_json, is_form)
+        parsed, form_pairs = _parse(raw, is_json, is_form, state)
 
-    pending = list(messages)
+    return _Replay(messages, receive, form), parsed, form_pairs, form, too_large
 
-    async def replay() -> Message:
-        if pending:
-            return pending.pop(0)
-        message = await receive()
-        if form is not None and message["type"] == "http.request":
-            form.feed(message.get("body", b""), last=not message.get("more_body", False))
+
+class _Replay:
+    __slots__ = ("pending", "receive", "form")
+
+    def __init__(self, messages, receive, form):
+        self.pending = iter(messages)
+        self.receive, self.form = receive, form
+
+    async def __call__(self):
+        message = next(self.pending, None)
+        if message is not None:
+            return message
+        message = await self.receive()
+        if self.form is not None and message["type"] == "http.request":
+            self.form.feed(message.get("body", b""), last=not message.get("more_body", False))
         return message
-
-    return replay, parsed, form_pairs, form, too_large
 
 
 HEAD = 65_536  # of a big body, looked at to tell one JSON document from anything else
@@ -341,13 +346,43 @@ def refuses_big(content_type: str, head: bytes) -> bool:
     return False  # a line that is JSON by itself is one of many
 
 
-def _parse(raw: bytes, is_json: bool, is_form: bool) -> tuple[Any, list[tuple[str, str]]]:
+# Quotes are consumed whole. No escape can introduce a marker inside a JSON string.
+_SAFE_JSON = re.compile(rb'(?:[^"\\($<&%]|"[A-Za-z0-9 _.,/+\-]*")*\Z')
+
+
+_SMALL_QUERY = re.compile(r"(?:[A-Za-z0-9_]{0,7}(?:=[A-Za-z0-9_]{0,7})?&)*[A-Za-z0-9_]{0,7}(?:=[A-Za-z0-9_]{0,7})?\Z")
+
+
+class QueryPairs:
+    __slots__ = ("raw", "small", "safe", "_pairs")
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.small = _SMALL_QUERY.fullmatch(raw) is not None
+        self.safe = self.small or REQUEST_MARKERS.search(raw) is None
+        self._pairs = None
+
+    def __iter__(self):
+        if self._pairs is None:
+            self._pairs = parse_pairs(self.raw)
+        return iter(self._pairs)
+
+
+def parse_pairs(raw):
+    if "%" in raw or "+" in raw:
+        return parse_qsl(raw, keep_blank_values=True)
+    return [(key, value) for part in raw.split("&") if part for key, _, value in (part.partition("="),)]
+
+
+def _parse(raw: bytes, is_json: bool, is_form: bool, state=None) -> tuple[Any, list[tuple[str, str]]]:
     """(json_or_text, form_pairs) for one body that is not multipart. Shared with the WSGI middleware."""
     if not raw:
         return None, []
     if is_form:
-        return None, parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+        return None, parse_pairs(raw.decode("utf-8", errors="replace"))
     if is_json:
+        if state is not None:
+            state.safe_body = _SAFE_JSON.fullmatch(raw) is not None
         try:
             return json.loads(raw), []
         except (ValueError, UnicodeDecodeError):

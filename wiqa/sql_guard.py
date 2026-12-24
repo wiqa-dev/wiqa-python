@@ -57,7 +57,8 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     result = _engine.check_sql(sql, inputs.strings, dialect)
     if result:
         return [Finding(*result)]
-    second = stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect)))
+    second = (stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect)))
+              if inputs.stored else None)
     return [second] if second else []
 
 
@@ -68,7 +69,8 @@ def _as_finding(result: _engine.Result) -> Finding | None:
 @context.harmless()
 def check_write(sql: Any, params: Any, inputs: context.RequestInputs | None) -> None:
     """Mass assignment: a privileged column written with the value the request sent for it."""
-    mass.raise_(inputs, mass.check_sql(inputs, sql, params))
+    if isinstance(sql, str) and mass._WRITE.match(sql):
+        mass.raise_(inputs, mass.check_sql(inputs, sql, params))
 
 
 _STYLES = {"qmark": "?", "numeric_dollar": "$", "named": ":"}  # the others take %s

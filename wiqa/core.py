@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 from . import allow, ban, context, cross_site, mass, mongo_guard, redirect, response_guard, sql_guard, upload_guard
-from .detect import Finding, scan_form, scan_json, scan_query
+from .detect import Finding, scan_request
 from .messages import explain
 
 cross_site_module = cross_site
@@ -47,6 +47,38 @@ def install_guards() -> list[str]:
 
 
 LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before that login path locks
+
+
+class RequestState:
+    __slots__ = ("engine", "path", "ip", "attacked", "safe_body", "_reference")
+
+    def __init__(self, engine, path, ip, attacked=False):
+        self.engine, self.path, self.ip = engine, path, ip
+        self.attacked = attacked
+        self.safe_body = False
+        self._reference = None
+
+    def __str__(self):
+        if self._reference is None:
+            self._reference = self.engine.new_reference()
+        return self._reference
+
+    def report(self, finding):
+        self.attacked = True
+        self.engine.report(finding, self.path, self.ip, self)
+
+    def notice(self, finding):
+        self.engine.notice(finding, self.path, self.ip, self)
+
+    def allows(self, finding):
+        return self.engine.allows_html(self.path, finding)
+
+    def warn(self, finding):
+        key = (finding.kind, finding.location, finding.detail)
+        seen = context.current().seen
+        if key not in seen:
+            seen.add(key)
+            self.engine._log_event(finding, self.path, self.ip, self)
 
 
 class Engine:
@@ -144,12 +176,9 @@ class Engine:
 
     @context.harmless(list)
     def scan_request(self, query_pairs: list[tuple[str, str]], body: Any,
-                     form_pairs: list[tuple[str, str]], path: str = "/") -> list[Finding]:
-        findings = scan_query(query_pairs)
-        if body is not None and not isinstance(body, str):  # a text body is judged where the app uses it
-            findings.extend(scan_json(body))
-        findings.extend(scan_form(form_pairs))
-        return [f for f in findings if not self.allows_html(path, f)]
+                     form_pairs: list[tuple[str, str]], path: str = "/", safe_query: bool = False, safe_body: bool = False) -> list[Finding]:
+        findings = scan_request(query_pairs, body, form_pairs, safe_query, safe_body)
+        return [f for f in findings if not self.allows_html(path, f)] if findings else findings
 
     @context.harmless()
     def cross_site_check(self, method: str, headers: Mapping[str, str], path: str, ip: str | None,
@@ -171,7 +200,7 @@ class Engine:
 
     @context.harmless()
     def _collect(self, *args: Any) -> context.RequestInputs:
-        return context.collect(*args)
+        return context.collect(*args, lazy=True)
 
     @context.harmless()
     def prepare(self, inputs: context.RequestInputs, report: Callable[[Finding], None], path: str,
@@ -180,18 +209,22 @@ class Engine:
         not be inspected whole (it was reported through report)."""
         inputs.mode = self.mode
         inputs.report = report
-        inputs.notice = lambda finding: self.notice(finding, path, ip, ref)
         inputs.mass_assignment = self.mass_assignment
         inputs.internal_hosts = self.internal_hosts
-        inputs.allows = lambda finding: self.allows_html(path, finding)
+        if isinstance(ref, RequestState):
+            inputs.notice = ref.notice
+            inputs.allows = ref.allows
+            inputs.warn = ref.warn
+        else:
+            inputs.notice = lambda finding: self.notice(finding, path, ip, ref)
+            inputs.allows = lambda finding: self.allows_html(path, finding)
 
-        def warn(finding: Finding) -> None:  # log-only findings (mass assignment in log mode), once each
-            key = (finding.kind, finding.location, finding.detail)
-            if key not in inputs.seen:
-                inputs.seen.add(key)
-                self._log_event(finding, path, ip, ref)
-
-        inputs.warn = warn
+            def warn(finding):
+                key = (finding.kind, finding.location, finding.detail)
+                if key not in inputs.seen:
+                    inputs.seen.add(key)
+                    self._log_event(finding, path, ip, ref)
+            inputs.warn = warn
         if inputs.overflow:
             finding = Finding("oversized-input", "request", inputs.overflow)
             report(finding)
@@ -209,7 +242,7 @@ class Engine:
         if not self.events_file:
             return
         line = json.dumps({"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "action": action,
-                           "kind": kind, "detail": detail, "path": path[:300], "ip": ip or "-", "ref": ref},
+                           "kind": kind, "detail": detail, "path": path[:300], "ip": ip or "-", "ref": str(ref)},
                           ensure_ascii=False)
         try:
             ban.append(self.events_file, line + "\n")
@@ -246,13 +279,13 @@ class Engine:
 
     def blocked_response(self, finding: Finding, ref: str) -> tuple[int, list[tuple[str, str]], bytes]:
         return self._json(BLOCK_STATUS, {
-            "detail": self.block_message, "error": "blocked_by_wiqa", "kind": finding.kind, "reference": ref,
+            "detail": self.block_message, "error": "blocked_by_wiqa", "kind": finding.kind, "reference": str(ref),
         })
 
     def banned_response(self, seconds_left: float, ref: str) -> tuple[int, list[tuple[str, str]], bytes]:
         minutes = max(1, round(seconds_left / 60))
         status, headers, body = self._json(BLOCK_STATUS, {
-            "detail": self.ban_message.format(minutes=minutes), "error": "banned_by_wiqa", "reference": ref,
+            "detail": self.ban_message.format(minutes=minutes), "error": "banned_by_wiqa", "reference": str(ref),
         })
         return status, headers + [("retry-after", str(int(seconds_left) + 1))], body
 
@@ -293,7 +326,7 @@ class Engine:
         minutes = max(1, round(seconds_left / 60))
         status, headers, body = self._json(LOCKED_STATUS, {
             "detail": DEFAULT_LOGIN_MESSAGE.format(minutes=minutes), "error": "login_locked_by_wiqa",
-            "reference": ref,
+            "reference": str(ref),
         })
         return status, headers + [("retry-after", str(int(seconds_left) + 1))], body
 
@@ -313,12 +346,16 @@ class Engine:
         self._log_event(Finding("error-leak", path, "debug-traceback"), path, ip, ref)
 
     def error_response(self, ref: str) -> tuple[int, list[tuple[str, str]], bytes]:
-        return self._json(ERROR_STATUS, {"detail": DEFAULT_ERROR_MESSAGE, "error": "server_error", "reference": ref})
+        return self._json(ERROR_STATUS, {"detail": DEFAULT_ERROR_MESSAGE, "error": "server_error", "reference": str(ref)})
+
+    @context.harmless(lambda: (None, []))
+    def response_facts(self, headers, scheme, request_headers):
+        return response_guard.header_facts(headers, False, scheme, request_headers)
 
     @context.harmless()
-    def check_settings(self, headers: list[tuple[str, str]], https: bool, app: Any, path: str) -> None:
+    def check_settings(self, headers: list[tuple[str, str]], https: bool, app: Any, path: str, warnings=None) -> None:
         """Warn once per process about risky cookies, CORS and DEBUG."""
-        for key, detail in response_guard.header_warnings(headers, https) + response_guard.debug_warnings(app):
+        for key, detail in (response_guard.header_warnings(headers, https) if warnings is None else warnings) + response_guard.debug_warnings(app):
             if key not in self._warned and len(self._warned) < 1_000:
                 self._warned.add(key)
                 self._log_event(Finding("misconfig", path, detail), path, None, "-")

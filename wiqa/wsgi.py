@@ -24,10 +24,11 @@ from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
 from . import context
-from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, Engine
+from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, RequestState, Engine
 from .detect import Finding
+from .middleware import QueryPairs
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
-from .response_guard import is_https, is_login_attempt, login_account
+from .response_guard import is_login_attempt, login_account
 
 __all__ = ["WiqaWSGIMiddleware"]
 
@@ -84,27 +85,29 @@ class WiqaWSGIMiddleware:
         peer = environ.get("REMOTE_ADDR")
         engine.check_proxy_setup(headers, peer)
         ip = engine.client_ip(headers, peer)
-        ref = engine.new_reference()
+        ref = RequestState(engine, path, ip)
 
         seconds_left = engine.ban_seconds_left(ip)
         if seconds_left:
             return _respond(start_response, *engine.banned_response(seconds_left, ref))
 
-        query_pairs = parse_qsl(_text(environ.get("QUERY_STRING", "")), keep_blank_values=True)
-        cross = engine.cross_site_check(environ.get("REQUEST_METHOD", "GET"), headers, path, ip, ref)
+        raw_query = _text(environ.get("QUERY_STRING", ""))
+        query_pairs = QueryPairs(raw_query)
+        safe_query = query_pairs.safe
+        cross = engine.cross_site_check(environ.get("REQUEST_METHOD", "GET"), headers, path, ip, ref) if environ.get("REQUEST_METHOD", "GET").upper() in ("POST", "PUT", "PATCH", "DELETE") else None
         if cross is not None:
             engine.report(cross, path, ip, ref)
             engine.record_attack(ip, path, ref)
             return _respond(start_response, *engine.blocked_response(cross, ref))
 
-        body, form_pairs, form, too_large = _buffer_body(environ, engine.max_body, engine.max_upload)
-        login_attempt = is_login_attempt(body, form_pairs)
+        body, form_pairs, form, too_large = _buffer_body(environ, engine.max_body, engine.max_upload, ref)
+        login_attempt = engine.logins.enabled and is_login_attempt(body, form_pairs)
         account = login_account(body, form_pairs) if login_attempt else ""
         locked = engine.login_locked_seconds(ip, path, login_attempt, account)
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
-        findings = engine.scan_request(query_pairs, body, form_pairs, path) + (form.findings if form else [])
+        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         for finding in findings:
@@ -113,19 +116,13 @@ class WiqaWSGIMiddleware:
             engine.record_attack(ip, path, ref)
             return _respond(start_response, *engine.blocked_response(findings[0], ref))
 
-        attacked = bool(findings)
+        ref.attacked = bool(findings)
         inputs: context.RequestInputs | None = None
         token = None
         if engine.guard_queries:
-            raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
-            inputs = engine.collect(query_pairs, body, form_pairs, path, raw_headers)
+            inputs = engine.collect(query_pairs, body, form_pairs, path, headers)
 
-            def report(finding: Finding) -> None:
-                nonlocal attacked
-                attacked = True
-                engine.report(finding, path, ip, ref)
-
-            oversized = engine.prepare(inputs, report, path, ip, ref)
+            oversized = engine.prepare(inputs, ref.report, path, ip, ref)
             if oversized is not None and engine.mode == "block":
                 engine.record_attack(ip, path, ref)
                 return _respond(start_response, *engine.blocked_response(oversized, ref))
@@ -145,15 +142,15 @@ class WiqaWSGIMiddleware:
             if inputs is not None and inputs.blocked is not None and not held.sent:
                 _close(result)  # drop the app's own (usually 500) answer
                 return _respond(start_response, *engine.blocked_response(inputs.blocked, ref))
-            location = next((v for k, v in held.headers or [] if k.lower() == "location"), None)
+            response_headers = held.headers
+            location, warnings = engine.response_facts(response_headers or (), environ.get("wsgi.url_scheme", "http"), headers)
             if (location is not None and inputs is not None and not held.sent
                     and engine.redirect_blocked(location, inputs)):
                 _close(result)
                 return _respond(start_response, *engine.blocked_response(inputs.blocked, ref))
             status = held.status
-            if held.headers is not None:
-                https = is_https(environ.get("wsgi.url_scheme", "http"), headers)
-                engine.check_settings(held.headers, https, None, path)
+            if response_headers is not None:
+                engine.check_settings(response_headers, False, None, path, warnings)
             if status >= 500 and not held.sent:
                 body_bytes = b"".join(result)
                 _close(result)
@@ -164,17 +161,12 @@ class WiqaWSGIMiddleware:
             if inputs is None or _is_whole(result, environ):
                 held.release()
                 return result
-            seen = attacked  # what comes later is counted when the answer ends
+            return _Streamed(result, held, inputs, ref)
 
-            def ended() -> None:
-                if attacked and not seen:
-                    engine.record_attack(ip, path, ref)
-            return _Streamed(result, held, inputs, ended,
-                             lambda finding: _respond(start_response, *engine.blocked_response(finding, ref)))
         finally:
             if token is not None:
                 context.deactivate(token)
-            if attacked:
+            if ref.attacked:
                 engine.record_attack(ip, path, ref)
             if login_attempt and status:
                 engine.record_login(ip, path, status, ref, account)
@@ -187,11 +179,14 @@ def _is_whole(result: Any, environ: Environ) -> bool:
 
 
 class _Streamed:
+    __slots__ = ("_result", "_held", "_inputs", "_ref", "_seen", "_pieces", "_refusal")
+
     """An answer whose pieces are made while it is sent, each inside the request's context."""
 
     def __init__(self, result: Iterable[bytes], held: _HeldResponse, inputs: context.RequestInputs,
-                 ended: Callable[[], None], refuse: Callable[[Finding], Iterable[bytes]]) -> None:
-        self._result, self._held, self._inputs, self._ended, self._refuse = result, held, inputs, ended, refuse
+                 ref: RequestState) -> None:
+        self._result, self._held, self._inputs = result, held, inputs
+        self._ref, self._seen = ref, ref.attacked
         self._pieces: Any = None
         self._refusal: Any = None
 
@@ -225,7 +220,8 @@ class _Streamed:
     def _refused(self) -> bool:
         if self._inputs.blocked is None or self._held.sent:
             return False
-        self._refusal = iter(self._refuse(self._inputs.blocked))
+        self._refusal = iter(_respond(self._held._start_response,
+                                     *self._ref.engine.blocked_response(self._inputs.blocked, self._ref)))
         return True
 
     def close(self) -> None:
@@ -234,10 +230,17 @@ class _Streamed:
             _close(self._result)
         finally:
             context.deactivate(token)
-            self._ended()
+            if self._ref.attacked and not self._seen:
+                self._ref.engine.record_attack(self._ref.ip, self._ref.path, self._ref)
+
+
+def _discard(data):
+    return None
 
 
 class _HeldResponse:
+    __slots__ = ("_start_response", "_args", "_passthrough", "sent", "_server_write")
+
     """Delays the app's start_response until we know the request was not blocked."""
 
     def __init__(self, start_response: StartResponse) -> None:
@@ -256,7 +259,7 @@ class _HeldResponse:
 
     @property
     def headers(self) -> list[tuple[str, str]] | None:
-        return list(self._args[1]) if self._args else None
+        return self._args[1] if self._args else None
 
     def start_response(self, status: str, headers: list, exc_info: Any = None) -> Callable[[bytes], Any]:
         if self._passthrough:
@@ -274,7 +277,7 @@ class _HeldResponse:
     def release(self) -> Callable[[bytes], Any]:
         if self._args is None:
             self._passthrough = True
-            return lambda data: None
+            return _discard
         if self._server_write is None:
             self.sent = True
             status, headers, exc_info = self._args
@@ -283,7 +286,58 @@ class _HeldResponse:
         return self._server_write
 
 
-def _headers(environ: Environ) -> dict[str, str]:
+_ENV_HEADERS = {name: "HTTP_" + name.upper().replace("-", "_") for name in
+                ("cookie", "host", "authorization", "origin", "sec-fetch-site", "x-forwarded-proto",
+                 "cf-visitor", "x-forwarded-for", "x-real-ip", "cf-connecting-ip")}
+_ABSENT = object()
+
+
+class _Headers:
+    __slots__ = ("environ", "_parsed")
+
+    def __init__(self, environ):
+        # WSGI header values are immutable strings. Keep them before the app can replace them.
+        self.environ = environ.copy()
+        self._parsed = None
+
+    def get(self, name, default=None):
+        if self._parsed is not None:
+            return self._parsed.get(name, default)
+        if name == "content-type":
+            value = self.environ.get("CONTENT_TYPE")
+            return value or default
+        key = _ENV_HEADERS.get(name)
+        if key is None:
+            key = "HTTP_" + name.upper().replace("-", "_")
+        value = self.environ.get(key)
+        return value if isinstance(value, str) else default
+
+    def __contains__(self, name):
+        return self.get(name, _ABSENT) is not _ABSENT
+
+    def items(self):
+        if self._parsed is None:
+            self._parsed = _raw_headers(self.environ)
+        return self._parsed.items()
+
+    def __iter__(self):
+        return iter(self.items())
+
+    def budget(self):
+        for key, name in (("HTTP_USER_AGENT", b"user-agent"), ("HTTP_REFERER", b"referer"), ("HTTP_COOKIE", b"cookie")):
+            value = self.environ.get(key)
+            if isinstance(value, str):
+                yield name, value
+        for key, value in self.environ.items():
+            if key.startswith("HTTP_X_") and isinstance(value, str):
+                yield key[5:].replace("_", "-").lower(), value
+
+
+def _headers(environ):
+    return _Headers(environ)
+
+
+def _raw_headers(environ: Environ) -> dict[str, str]:
     headers = {key[5:].replace("_", "-").lower(): value for key, value in environ.items()
                if key.startswith("HTTP_") and isinstance(value, str)}
     if environ.get("CONTENT_TYPE"):
@@ -299,7 +353,7 @@ def _text(value: str) -> str:
         return value
 
 
-def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD,
+def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_UPLOAD, state=None,
                  ) -> tuple[Any, list[tuple[str, str]], FormScan | None, bool]:
     """Read the body once and put it back as a fresh stream for the app.
 
@@ -344,7 +398,7 @@ def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_
     if form is not None:
         form.feed(raw, last=True)
         return None, form.fields, form, False
-    return *_parse(raw, is_json, is_form), None, False
+    return *_parse(raw, is_json, is_form, state), None, False
 
 
 class _Judged(io.RawIOBase):

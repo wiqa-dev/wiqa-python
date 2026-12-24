@@ -150,9 +150,7 @@ def _result(line: str) -> Result:
     return kind, location, detail
 
 
-# The engine ignores user text without SQL punctuation or an SQL keyword (keywords are ASCII), so text
-# with neither is dropped here and plain Arabic or numbers never cost a trip into Rust. This is a
-# superset of the engine's own test, so it never drops text the engine would look at.
+# Keep the existing guarded SQL call and fault behavior, including ordinary ASCII words.
 _SQL_MAY_MATTER = re.compile(r"""['"`;()=<>|&+\-*/#%,]|[A-Za-z]""")
 
 
@@ -202,6 +200,12 @@ def user_hosts(strings: Iterable[str]) -> set[str]:
 @functools.lru_cache(maxsize=4096)
 def classify(address: str) -> str | None:
     return call(OP_CLASSIFY, [address]) or None
+
+
+def scan_values(values: Iterable[str]) -> list[tuple[int, str]]:
+    """OP_SCAN returns both request checks for every value in one native call."""
+    return [(int(index), kind) for index, kind in
+            (line.split("\t") for line in call(OP_SCAN, values).splitlines())]
 
 
 def regex_risk(value: str) -> bool:
