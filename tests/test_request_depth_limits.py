@@ -10,7 +10,7 @@ from wiqa.middleware import _parse
 
 @pytest.mark.parametrize('depth', [600, 100_000])
 @pytest.mark.parametrize('source', ['body', 'query', 'form'])
-def test_release_10_deep_json_is_oversized(depth, source):
+def test_deep_json_is_oversized(depth, source):
     text = '[' * depth + '0' + ']' * depth
     body, pairs = _parse(text.encode(), True, False) if source == 'body' else (None, [('q', text)])
     inputs = collect(pairs if source == 'query' else [], body, pairs if source == 'form' else [], '/', [])
@@ -19,7 +19,7 @@ def test_release_10_deep_json_is_oversized(depth, source):
 
 @pytest.mark.parametrize('mode', ['monitor', 'block'])
 @pytest.mark.parametrize('source', ['body', 'query'])
-def test_release_10_wsgi_keeps_monitor_body_and_refuses_block(mode, source):
+def test_wsgi_keeps_monitor_body_and_refuses_block(mode, source):
     raw = ('[' * 100_000 + '0' + ']' * 100_000).encode()
     seen = []
 

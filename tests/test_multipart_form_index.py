@@ -14,7 +14,7 @@ class CountedStrings(list):
         return super().__iter__()
 
 
-def test_release_form_fields_merge_without_rescanning_history():
+def test_form_fields_merge_without_rescanning_history():
     strings = CountedStrings(['initial'])
     inputs = RequestInputs(strings=strings)
     started = time.perf_counter()
@@ -34,7 +34,7 @@ def test_release_form_fields_merge_without_rescanning_history():
     lambda values: values.remove('initial'),
     lambda values: values.__imul__(0),
 ])
-def test_release_form_index_tracks_list_mutations(change):
+def test_form_index_tracks_list_mutations(change):
     inputs = RequestInputs(strings=['initial'])
     inputs.add_form([('one', 'value')])
     change(inputs.strings)
@@ -42,7 +42,7 @@ def test_release_form_index_tracks_list_mutations(change):
     assert 'initial' in inputs.strings
 
 
-def test_release_form_index_tracks_replaced_strings():
+def test_form_index_tracks_replaced_strings():
     inputs = RequestInputs(strings=['initial'])
     inputs.add_form([('one', 'value')])
     inputs.strings = ['new', 'other', 'same-length']

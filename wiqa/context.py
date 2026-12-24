@@ -104,6 +104,7 @@ class RequestInputs:
     # mass assignment: the body and form fields as sent, the setting, and the log-only reporter
     mass_body: Any = None
     mass_pairs: list[tuple[str, str]] = field(default_factory=list)
+    mass_fields: list[tuple[str, Any]] = field(default_factory=list)
     mass_assignment: str = "log"
     warn: Callable[[Finding], None] | None = None
     # weaknesses in the app's code (weak hashing, JWT misuse): logged, never blocked, not an attack
@@ -131,6 +132,8 @@ class RequestInputs:
         self.operator_values.extend(late.operator_values)
         self.secrets.extend(late.secrets)
         self.mass_pairs.extend(pairs)
+        from .mass import is_privileged, plain
+        self.mass_fields.extend((plain(k), v) for k, v in pairs if is_privileged(k) and v)
         self.overflow = self.overflow or late.overflow
         self.cache.clear()
 
@@ -348,6 +351,9 @@ def collect(
     inputs.strings = list(strings)
     inputs.mass_body = body
     inputs.mass_pairs = pairs
+    from .mass import is_privileged, plain, sent_fields
+    inputs.mass_fields = sent_fields(body) + [(plain(key), value) for key, value in pairs
+                                              if is_privileged(key) and value]
     return inputs
 
 

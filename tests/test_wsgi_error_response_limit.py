@@ -1,7 +1,7 @@
 from wiqa import WiqaWSGIMiddleware
 
 
-def test_release_wsgi_error_response_is_bounded_and_closes():
+def test_wsgi_error_response_is_bounded_and_closes():
     made = []
     closed = []
 
