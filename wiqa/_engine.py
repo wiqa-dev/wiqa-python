@@ -166,15 +166,15 @@ def check_template(source: str, users: Iterable[str], syntax: str) -> Result:
     return _result(call(OP_TEMPLATE, [source, syntax, *hits])) if hits else None
 
 
-def record_of(sql: str, dialect: str = "") -> tuple[str, list[str], str, list[tuple[str, list[str]]]] | None:
-    """Which record a statement names (wiqa-engine/src/record.rs): (table, columns the WHERE mentions, what a
-    SELECT reads, [(column, values)]), or None."""
-    out = call(OP_RECORD, [sql, dialect])
-    if not out:
-        return None
-    _verb, table, mentioned, selected, *conditions = out.split("\n")
-    named = [line.split("\t") for line in conditions]
-    return table, mentioned.split(","), selected, [(column, values) for column, *values in named]
+def records_of(sql: str, dialect: str, table: str) -> list[tuple[str, list[str], str, list[tuple[str, list[str]]]]]:
+    """The records a statement names in one table (wiqa-engine/src/record.rs), one per place the table stands:
+    (table as written, columns the WHERE mentions, what a SELECT reads, [(column, values)])."""
+    found = []
+    for one in filter(None, call(OP_RECORD, [sql, dialect, table]).split("\x1e")):
+        _verb, written, mentioned, selected, *conditions = one.split("\n")
+        named = [line.split("\t") for line in conditions]
+        found.append((written, mentioned.split(","), selected, [(column, values) for column, *values in named]))
+    return found
 
 
 def check_shell(command: str, users: Iterable[str], windows: bool) -> Result:

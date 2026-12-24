@@ -71,8 +71,8 @@ def _questions(query: Any, params: Any, dialect: str, style: str, cursor: Any, m
     if not idor.table_rules or context.current() is None:
         return []
     text = _text(query, cursor)
-    found = [sql_owner.question(text, one, dialect, style) for one in (params or () if many else (params,))]
-    return [asked for asked in found if asked is not None]
+    return [asked for one in (params or () if many else (params,))
+            for asked in sql_owner.questions(text, one, dialect, style)]
 
 
 def _new_cursor(cursor: Any) -> Callable[[], Any]:
@@ -420,6 +420,16 @@ def install_connects() -> None:
     _install_psycopg2()
 
 
+def _is_open(connection: Any) -> bool:
+    if not isinstance(connection, sqlite3.Connection):
+        return not connection.closed
+    try:
+        connection.total_changes  # noqa: B018  raises on a closed connection, and asks the database nothing
+    except sqlite3.ProgrammingError:
+        return False
+    return True
+
+
 def warn_of_early_connections() -> int:
     """Say so when a connection was opened before `import wiqa`: SQL sent on it is not checked.
 
@@ -429,8 +439,8 @@ def warn_of_early_connections() -> int:
     unchecked = [(sqlite3.Connection, _CheckedConnection)]
     if psycopg2 is not None:
         unchecked.append((psycopg2.connection, _Psycopg2Connection))
-    kinds = [type(thing) for thing in gc.get_objects()]
-    early = sum(any(issubclass(kind, base) and not issubclass(kind, checks) for base, checks in unchecked) for kind in kinds)
+    early = sum(any(issubclass(type(thing), base) and not issubclass(type(thing), checks) for base, checks in unchecked)
+                and _is_open(thing) for thing in gc.get_objects())
     if early:
         logging.getLogger("wiqa").warning(
             "wiqa: %d sqlite3 or psycopg2 connection(s) were opened before `import wiqa`, so SQL sent on them is NOT "

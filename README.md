@@ -10,7 +10,7 @@ Wiqa is an open-source security layer that runs *inside* your app, not in front 
 
 This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy, the Django ORM, psycopg, asyncpg, PyMySQL, mysqlclient, mysql-connector-python, aiomysql, sqlite3 or aiosqlite**. The checks run in the same Rust engine as [wiqa-node](https://github.com/wiqa-dev/wiqa-node), so both libraries give the same answer for the same input. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.11). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.12). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
 ## What it catches
 
@@ -217,7 +217,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 574 tests
+.venv/bin/python -m pytest -q            # 648 tests
 ```
 
 ## What it does not do (yet)
@@ -227,11 +227,11 @@ python -m venv .venv
 - With WSGI (Flask, Django), an answer sent as a generator is guarded while it is made. A refusal after its first piece was sent stops the query, but the status is already on its way, so the visitor gets a cut answer instead of a 403.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
-- IDOR: a record reached only through a join, a subquery or an aggregate's later stages is not checked. SQL needs `sql=True`.
+- IDOR in SQL needs `sql=True`. Joined tables, `WITH` and subqueries whose rows are returned are checked; a record that only decides which other rows are returned (`WHERE order_id IN (SELECT id FROM orders WHERE id = %s)`) is not, nor is one an aggregate reaches after its first `$match`. A condition on another joined table that rows have to meet (`JOIN members m ON m.order_id = o.id AND m.user_id = ?`) counts as the app's own check when its column has the owner's name.
 - SSRF: the host the user sent is checked after DNS, and redirects that `requests`, `httpx`, `aiohttp`, `urllib3` and `urllib` follow are checked hop by hop, so a public URL that redirects to an internal address is stopped. Redirects in other HTTP clients, and clients with a network stack of their own (`pycurl`), are not hooked. Hosts in `Referer`/`User-Agent` are never treated as user-chosen.
-- XML external entities are checked in `lxml`'s `fromstring`, `XML`, `parse` and `fromstringlist`, not in `iterparse` or a parser that is fed by hand.
+- XML external entities are checked in every way `lxml` reads a document (`iterparse` and `parser.feed()` too), except a file named by its path, a stream that cannot be rewound, and parser classes taken from `lxml` before `import wiqa`.
 - Open redirects are judged on the `Location` header. A redirect done in the page itself (a meta refresh, `window.location` in script) is not.
-- Wheels are built for Linux (x86_64 and ARM64, glibc 2.28 or newer), macOS (Intel and Apple Silicon) and Windows x64. On Alpine Linux (musl) or another platform, build [wiqa-engine](https://github.com/wiqa-dev/wiqa-engine) with `cargo build --release` and set `WIQA_ENGINE_LIB` to the library.
+- Wheels are built for Linux (x86_64 and ARM64, glibc 2.28 or newer), Alpine Linux (musl 1.2, x86_64 and ARM64), macOS (Intel and Apple Silicon) and Windows x64. On another platform, build [wiqa-engine](https://github.com/wiqa-dev/wiqa-engine) with `cargo build --release` and set `WIQA_ENGINE_LIB` to the library.
 - XSS is detected in the **input**. It does not encode your output, so keep escaping in your templates.
 - In `block` mode any user text inside `$where` is refused, even harmless text, because that code shape is unsafe by design.
 - A field that legitimately accepts HTML (a rich-text body) will be flagged by the request check until you name it in `html_fields`. Use `monitor` first and see.
@@ -251,6 +251,7 @@ python -m venv .venv
 - **Done in 0.9:** disguised uploads, cross-site requests, psycopg/asyncpg/PyMySQL, the Arabic monthly report.
 - **Done in 0.10:** the checks moved to the Rust engine shared with [wiqa-node](https://github.com/wiqa-dev/wiqa-node); open redirects, mass assignment and second-order injection; SSRF through redirects; cookies, custom headers, text bodies, base64 and JSON inside values; no size limit left for padding to hide an attack behind.
 - **Done in 0.11:** uploads of any size judged piece by piece; ownership in SQL written by hand, bulk statements and aggregates; template injection and XML external entities; `internal_hosts`, `html_fields`, `bans_file`; streamed Flask and Django answers; redirects in aiohttp and urllib3; uvloop.
+- **Done in 0.12:** ownership through joins, `WITH` and subqueries; XML read piece by piece; wheels for Alpine Linux.
 - **Next:** real-world runs, an optional dashboard, WhatsApp alerts.
 
 ## Security

@@ -88,23 +88,21 @@ class _Row(dict):
     __getattr__ = dict.get
 
 
-@context.harmless()
-def question(sql: Any, params: Any, dialect: str, style: str) -> Question | None:
+@context.harmless(list)
+def questions(sql: Any, params: Any, dialect: str, style: str) -> list[Question]:
     """style: how this driver writes parameters, "?" | "%s" | "$" | ":"."""
     inputs = context.current()
     if not idor.table_rules or not idor.checked(inputs) or not isinstance(sql, str) or sql.startswith(MARK):
-        return None
+        return []
     lower = sql.lower()
-    if not any(table in lower for table in idor.table_rules):
-        return None
-    record = _engine.record_of(sql, dialect)
-    if record is None:
-        return None
+    found = [_question(inputs, rule, table, record, params, style)
+             for table, rule in idor.table_rules.items() if table in lower and rule not in _broken
+             for record in _engine.records_of(sql, dialect, table)]
+    return [asked for asked in found if asked is not None]
+
+
+def _question(inputs: Any, rule: Any, table: str, record: tuple, params: Any, style: str) -> Question | None:
     written, mentioned, selected, conditions = record
-    table = _plain(written)
-    rule = idor.table_rules.get(table)
-    if rule is None or rule in _broken:
-        return None
     owner = rule.field.lower()
     if owner in mentioned:
         asked = [_value(v, params) for column, values in conditions if _plain(column) == owner for v in values]
