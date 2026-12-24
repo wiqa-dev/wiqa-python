@@ -72,7 +72,7 @@ def _value_findings(value: str, location: str) -> list[Finding]:
     found = []
     # a sentence that mentions a pattern ("my regex (a+)+ is slow") is prose, not a pattern; a $regex or
     # re.compile built from user text is still judged where it is used
-    if not any(c.isspace() for c in value) and regex_risk(value):
+    if "(" in value and not any(c.isspace() for c in value) and regex_risk(value):
         found.append(Finding("regex-dos", location, "nested-quantifier"))
     if xss_risk(value):
         found.append(Finding("xss", location, "script-markup"))
