@@ -108,8 +108,39 @@ jobs:
           name: wheel-${{ matrix.name }}
           path: dist/*.whl
 
+  # Alpine Linux (musl). Built and tried with docker run, because actions do not run inside an ARM Alpine container.
+  alpine:
+    needs: test
+    name: wheel musllinux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the engine and the wheel
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/musllinux_1_2_${{ matrix.arch }} sh scripts/build_musl_wheel.sh
+          sudo chown -R "$USER" dist && ls dist
+      - name: Install it on plain Alpine and run a check
+        run: |
+          for version in 3.10 3.13; do
+            docker run --rm -v "$PWD/dist:/dist" python:$version-alpine sh -c 'pip install --no-index /dist/*.whl && python -c "
+          import wiqa, wiqa._engine as e
+          f = e.check_sql(\"SELECT * FROM t WHERE a = \x27x\x27 OR 1=1--\x27\", [\"x\x27 OR 1=1--\"], \"sqlite\")
+          assert f and f[0] == \"sql-injection\", f
+          print(wiqa.__version__, f)"'
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-musllinux-${{ matrix.arch }}
+          path: dist/*.whl
+
   pypi:
-    needs: wheels
+    needs: [wheels, alpine]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     environment:

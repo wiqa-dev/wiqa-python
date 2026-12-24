@@ -111,7 +111,8 @@ def _before_cursor_execute(conn: Any, cursor: Any, statement: str, parameters: A
     if idor.table_rules:
         style = _STYLES.get(getattr(conn.dialect, "paramstyle", ""), "%s")
         for one in parameters if executemany else (parameters,):
-            sql_owner.ask(sql_owner.question(statement, one, dialect, style), conn.connection.cursor)
+            for asked in sql_owner.questions(statement, one, dialect, style):
+                sql_owner.ask(asked, conn.connection.cursor)
 
 
 # rows the app reads back through SQLAlchemy, kept for the second-order check

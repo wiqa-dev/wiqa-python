@@ -39,6 +39,20 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+  # Alpine Linux: another libc, and busybox as the shell
+  alpine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The wheel for Alpine
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/musllinux_1_2_x86_64 sh scripts/build_musl_wheel.sh
+          sudo chown -R "$USER" .
+      - name: The tests, on the installed wheel
+        run: |
+          docker run --rm -v "$PWD:/src" python:3.13-alpine sh -c '
+            pip install -q "$(ls /src/dist/*.whl)[dev]" && cp -r /src /try && rm -r /try/wiqa && cd /try && python -m pytest -q'
+
   # every driver against a real server
   databases:
     runs-on: ubuntu-latest

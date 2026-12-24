@@ -283,3 +283,17 @@ def test_a_connection_opened_before_wiqa_is_imported_is_named_in_the_log(mode):
     """It cannot be given the checks any more, so it must never be silent."""
     code = EARLY.format(order="before import", call="execute", mode=mode)
     assert json.loads(python("-c", code)) == [200, True]
+
+
+def test_a_connection_closed_before_wiqa_is_not_reported():
+    code = textwrap.dedent("""
+        import json, logging, sqlite3
+        closed, still_open = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
+        closed.close()
+        logging.disable(logging.CRITICAL)
+        from wiqa import driver_guard
+        first = driver_guard.warn_of_early_connections()
+        still_open.close()
+        print(json.dumps([first, driver_guard.warn_of_early_connections()]))
+    """)
+    assert json.loads(python("-c", code)) == [1, 0]

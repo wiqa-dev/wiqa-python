@@ -163,7 +163,7 @@ def test_when_the_owner_cannot_be_read(mode, caplog):
 
     def lose_the_connection():
         context.current().mode = mode
-        sql_owner.question(sql, (2,), "sqlite", "?").failed(TimeoutError("the server did not answer"))
+        sql_owner.questions(sql, (2,), "sqlite", "?")[0].failed(TimeoutError("the server did not answer"))
 
     with caplog.at_level(logging.WARNING, "wiqa"):
         if mode == "block":  # nobody knows whose record it is, so the statement does not run
@@ -179,7 +179,7 @@ def test_a_victim_hidden_in_a_very_long_list():
     ids = [2, *range(1000, 71_000)]
 
     def ask():
-        asked = sql_owner.question("delete from orders where id = ANY(%s)", (ids,), "postgresql", "%s")
+        asked = sql_owner.questions("delete from orders where id = ANY(%s)", (ids,), "postgresql", "%s")[0]
         assert asked.params == []
         asked.judge([dict(zip(("wiqa_owner",), row)) for row in database().execute(asked.text).fetchall()])
     assert as_ali({"ids": ids}, ask) == "idor"
@@ -195,3 +195,50 @@ def test_a_generator_of_rows_reaches_the_driver_whole():
     run = driver_guard._wrap(Cursor.executemany, "mysql")
     rows = [(1, "a"), (2, "b")]
     assert as_ali({"q": "x"}, lambda: run(Cursor(), "insert into orders values (%s, %s)", (r for r in rows))) == rows
+
+
+@pytest.mark.parametrize("sql", [
+    "select i.name, o.total from items i join orders o on o.id = i.order_id where o.id = ?",
+    "select i.name, o.total from items i join orders o on o.id = i.order_id where i.order_id = ?",
+    "select * from items i left join orders o on o.id = i.order_id where i.order_id = ?",
+    "select * from (select * from orders where id = ?) x",
+    "with o as (select * from orders where id = ?) select * from o",
+    "select name, (select total from orders where id = ?) from items",
+])
+def test_a_record_reached_through_a_join_a_with_or_a_subquery(sql):
+    db = database()
+    db.executescript("create table items (id integer primary key, order_id int, name text);"
+                     "insert into items values (7, 2, 'pen'), (8, 1, 'ink')")
+    assert as_ali({"id": 2}, lambda: db.execute(sql, (2,)).fetchall()) == "idor"
+    assert as_ali({"id": 1}, lambda: db.execute(sql, (1,)).fetchall())
+
+
+def test_the_apps_own_check_may_stand_in_the_join():
+    db = database()
+    db.executescript("create table items (id integer primary key, order_id int); insert into items values (7, 2)")
+    sql = "select * from items i join orders o on o.id = i.order_id and o.owner_id = ? where o.id = ?"
+    assert as_ali({"id": 2}, lambda: db.execute(sql, ("ali", 2)).fetchall()) == []
+
+
+def test_two_tables_with_owners_in_one_statement():
+    db = database()
+    db.executescript("create table bills (id integer primary key, order_id int, owner_id text);"
+                     "insert into bills values (5, 1, 'sara'), (6, 1, 'ali')")
+    owned_by("bills", "owner_id", sql=True)
+    sql = "select * from orders o join bills b on b.order_id = o.id where o.id = ? and b.id = ?"
+    read = lambda order, bill: as_ali({"order_id": order, "bill_id": bill}, lambda: db.execute(sql, (order, bill)).fetchall())  # noqa: E731
+    assert read(1, 5) == "idor"
+    assert read(2, 6) == "idor"
+    assert len(read(1, 6)) == 1
+
+
+@pytest.mark.parametrize("sql", [
+    "select o.* from orders o left join favorites f on f.order_id = o.id and f.owner_id = ? where o.id = ?",
+    "select o.total, (select count(*) from favorites where owner_id = ?) from orders o where o.id = ?",
+    "select order_id from favorites where owner_id = ? union all select total from orders where id = ?",
+])
+def test_the_owner_column_of_another_table_is_no_check(sql):
+    db = database()
+    db.execute("create table favorites (order_id int, owner_id text)")
+    assert as_ali({"id": 2}, lambda: db.execute(sql, ("ali", 2)).fetchall()) == "idor"
+    assert len(as_ali({"id": 1}, lambda: db.execute(sql, ("ali", 1)).fetchall())) == 1

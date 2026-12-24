@@ -26,7 +26,8 @@ def _wiqa_execute_wrapper(execute: Callable[..., Any], sql: Any, params: Any, ma
         sql_guard.check_write(sql, list(params) if many and params is not None else params, inputs)
         if idor.table_rules and ctx.get("connection") is not None:
             for one in params or () if many else (params,):
-                sql_owner.ask(sql_owner.question(sql, one, vendor, "%s"), ctx["connection"].cursor)
+                for asked in sql_owner.questions(sql, one, vendor, "%s"):
+                    sql_owner.ask(asked, ctx["connection"].cursor)
     return execute(sql, params, many, ctx)
 
 
