@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
-OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN = range(1, 10)
+OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD = range(1, 11)
 _NAMES = {"win32": "wiqa_engine.dll", "darwin": "libwiqa_engine.dylib"}
 
 Result = Optional[Tuple[str, str, str]]
@@ -159,6 +159,17 @@ def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
     # only text that appears in the statement can change it
     hits = [u for u in users if u and u in sql and _SQL_MAY_MATTER.search(u)]
     return _result(call(OP_SQL, [sql, dialect, *hits])) if hits else None
+
+
+def record_of(sql: str, dialect: str = "") -> tuple[str, list[str], str, list[tuple[str, list[str]]]] | None:
+    """Which record a statement names (wiqa-engine/src/record.rs): (table, columns the WHERE mentions, what a
+    SELECT reads, [(column, values)]), or None."""
+    out = call(OP_RECORD, [sql, dialect])
+    if not out:
+        return None
+    _verb, table, mentioned, selected, *conditions = out.split("\n")
+    named = [line.split("\t") for line in conditions]
+    return table, mentioned.split(","), selected, [(column, values) for column, *values in named]
 
 
 def check_shell(command: str, users: Iterable[str], windows: bool) -> Result:

@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from typing import Any, NamedTuple
 
-from . import _engine, context, mass, stored
+from . import _engine, context, idor, mass, sql_owner, stored
 from .detect import Finding
 
 class Token(NamedTuple):
@@ -69,6 +69,9 @@ def check_write(sql: Any, params: Any, inputs: context.RequestInputs | None) -> 
     mass.raise_(inputs, mass.check_sql(inputs, sql, params))
 
 
+_STYLES = {"qmark": "?", "numeric_dollar": "$", "named": ":"}  # the others take %s
+
+
 def _before_cursor_execute(conn: Any, cursor: Any, statement: str, parameters: Any,
                            ctx: Any, executemany: bool) -> None:
     inputs = context.current()
@@ -78,6 +81,10 @@ def _before_cursor_execute(conn: Any, cursor: Any, statement: str, parameters: A
     for finding in check(statement, inputs, dialect):
         inputs.handle(finding)
     check_write(statement, parameters, inputs)
+    if idor.table_rules:
+        style = _STYLES.get(getattr(conn.dialect, "paramstyle", ""), "%s")
+        for one in parameters if executemany else (parameters,):
+            sql_owner.ask(sql_owner.question(statement, one, dialect, style), conn.connection.cursor)
 
 
 # rows the app reads back through SQLAlchemy, kept for the second-order check

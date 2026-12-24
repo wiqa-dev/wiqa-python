@@ -13,10 +13,10 @@ Repeated IDOR findings count as attacks, so ban_after bans a client walking thro
 while a client walking through their own never collects a single strike.
 
 Covered: MongoDB (reads, writes, bulk_write, aggregate by its first $match stages, and any query that
-filters on another user's owner value), SQLAlchemy ORM objects (load event) and Django models
-(post_init). Writes on MongoDB are checked before they run, with one extra lookup of the owner field; a
-read whose projection leaves the owner out gets the same lookup. Not covered: bulk update()/delete() or
-.values() in SQLAlchemy and Django, which load no objects, and SQL written by hand.
+filters on another user's owner value), SQLAlchemy ORM objects (load event), Django models (post_init),
+and SQL statements that name a record (sql_owner.py): written by hand on a table declared with sql=True,
+or made by a declared model's bulk update()/delete()/values(). Writes on MongoDB are checked before they run, with one extra lookup of the owner field; a
+read whose projection leaves the owner out gets the same lookup.
 """
 from __future__ import annotations
 
@@ -44,20 +44,33 @@ class Rule:
     monitor: bool = False  # log only, even when the middleware blocks: for rolling a new rule out safely
 
 
+@dataclass(frozen=True)
+class TableRule(Rule):
+    location: str = ""
+    key: str | None = None  # the primary key's column
+    model: bool = False  # a mapped class, whose loaded objects are judged by its own event
+
+
 _collection_rules: dict[str, Rule] = {}
+table_rules: dict[str, TableRule] = {}  # SQL tables by lower-case name, see sql_owner.py
 
 
 def owned_by(target: Any, field: str = "owner_id", shared_if: Callable[[Any], bool] | None = None,
-             monitor: bool = False) -> None:
+             monitor: bool = False, sql: bool = False) -> None:
     """Declare that records of `target` belong to the user in `field`.
 
     target: a MongoDB collection name ("orders"), a SQLAlchemy mapped class, or a Django model class.
+    sql: target is a SQL table: statements written by hand that name one of its records are checked too.
     shared_if: optional record -> bool; True means everyone may open it (a public project, a listing).
     monitor: only log this rule's findings, even in block mode. Start new rules this way for a week.
     """
     rule = Rule(field, shared_if, monitor)
     if isinstance(target, str):
-        _collection_rules[target] = rule
+        if sql:
+            table = target.split(".")[-1].lower()
+            table_rules[table] = TableRule(field, shared_if, monitor, f"sql.{table}")
+        else:
+            _collection_rules[target] = rule
         return
     if _is_django_model(target):
         _watch_django(target, rule)
@@ -81,13 +94,14 @@ def set_user(user_id: Any, *, also: Iterable[Any] = (), admin: bool = False) -> 
 
 
 def clear_rules() -> None:
-    """Forget Mongo collection rules (tests)."""
+    """Forget the rules on collections and tables (tests)."""
     _collection_rules.clear()
+    table_rules.clear()
 
 
 # ---------- the decision ----------
 
-def _checked(inputs: context.RequestInputs | None) -> bool:
+def checked(inputs: context.RequestInputs | None) -> bool:
     return inputs is not None and inputs.user_set and not inputs.admin
 
 
@@ -179,7 +193,7 @@ def mongo_before(collection: Any, method: str, spec: Any, where: str | None = No
     comments of a post, the orders of a customer) normally holds other people's records.
     """
     inputs = context.current()
-    if not _checked(inputs):
+    if not checked(inputs):
         return None
     rule = mongo_rule(collection)
     if rule is None:
@@ -237,7 +251,7 @@ def owner_hidden(plan: MongoPlan, doc: Any) -> bool:
 
 def mongo_check_doc(plan: MongoPlan, doc: Any) -> None:
     inputs = context.current()
-    if not _checked(inputs) or not isinstance(doc, dict):
+    if not checked(inputs) or not isinstance(doc, dict):
         return
     emit(plan.rule, check_record(plan.rule, doc.get(plan.rule.field), doc, _named_record(plan, doc, inputs), inputs,
                                  plan.location), inputs)
@@ -254,18 +268,27 @@ def _watch_sqlalchemy(model: Any, rule: Rule) -> None:
 
     def on_load(target: Any, _context: Any) -> None:
         inputs = context.current()
-        if not _checked(inputs):
+        if not checked(inputs):
             return
         identity = sa_inspect(target).identity or ()
         location = f"sql.{getattr(model, '__tablename__', model.__name__)}"
         emit(rule, check_record(rule, getattr(target, rule.field, None), target,
                                 is_named(identity, inputs), inputs, location), inputs)
 
+    columns = getattr(sa_inspect(model), "columns", {})
+    if rule.field in columns:
+        table = str(getattr(model, "__tablename__", model.__name__))
+        table_rules[table.lower()] = TableRule(columns[rule.field].name, rule.shared_if, rule.monitor, f"sql.{table}",
+                                               sa_inspect(model).primary_key[0].name, True)
     if not event.contains(model, "load", on_load):
         event.listen(model, "load", on_load)
 
 
 # ---------- Django ----------
+
+def _last(table: str) -> str:
+    return table.split(".")[-1].strip('"').lower()
+
 
 def _is_django_model(target: Any) -> bool:
     return isinstance(target, type) and hasattr(target, "_meta") and hasattr(target, "objects")
@@ -276,10 +299,15 @@ def _watch_django(model: Any, rule: Rule) -> None:
 
     def on_init(sender: Any, instance: Any, **kwargs: Any) -> None:
         inputs = context.current()
-        if not _checked(inputs) or instance.pk is None:
+        if not checked(inputs) or instance.pk is None:
             return
         location = f"django.{model._meta.db_table}"
         emit(rule, check_record(rule, getattr(instance, rule.field, None), instance,
                                 is_named([instance.pk], inputs), inputs, location), inputs)
 
+    meta = model._meta
+    column = next((f.column for f in meta.concrete_fields if rule.field in (f.attname, f.name)), None)
+    if column:
+        table_rules[_last(meta.db_table)] = TableRule(column, rule.shared_if, rule.monitor, f"django.{meta.db_table}",
+                                                      meta.pk.column, True)
     post_init.connect(on_init, sender=model, weak=False, dispatch_uid=f"wiqa-idor-{model._meta.label}")

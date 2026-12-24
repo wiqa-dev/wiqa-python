@@ -79,6 +79,8 @@ class RequestInputs:
     # what the owner declared as wanted: (host, port) users may name, and fields that hold HTML
     internal_hosts: frozenset[tuple[str, int]] = frozenset()
     allows: Callable[[Finding], bool] = lambda finding: False
+    # (table, id) of records already found to be this user's
+    judged: set[tuple[str, str]] = field(default_factory=set)
 
     def note(self, finding: Finding) -> None:
         if self.notice is not None:
