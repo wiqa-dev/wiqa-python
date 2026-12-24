@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
 from . import context
+from .allow import UNREAD
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, RequestState, Engine, install_guards
 from .detect import Finding, REQUEST_MARKERS
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
@@ -66,13 +67,14 @@ class WiqaMiddleware:
         mass_assignment: str = "log",
         internal_hosts: Iterable[str] | None = None,
         html_fields: Mapping[str, Iterable[str]] | None = None,
+        paths: Mapping[str, str | Iterable[str]] | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
                              max_upload, cross_site, trusted_origins, events_file, bans_file,
-                             redirect_hosts, mass_assignment, internal_hosts, html_fields)
+                             redirect_hosts, mass_assignment, internal_hosts, html_fields, paths)
 
     @property
     def mode(self) -> str:
@@ -83,8 +85,8 @@ class WiqaMiddleware:
             await self.app(scope, receive, send)
             return
 
-        engine = self.engine
         path = scope.get("path", "")
+        engine = self.engine.at(path)
         headers = _headers(scope)
         peer = (scope.get("client") or (None,))[0]
         engine.check_proxy_setup(headers, peer)
@@ -118,6 +120,7 @@ class WiqaMiddleware:
         findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
+        findings = engine.refused(findings, path, ip, ref)
         for finding in findings:
             engine.report(finding, path, ip, ref)
         if findings and engine.mode == "block":
@@ -139,6 +142,7 @@ class WiqaMiddleware:
             token = context.activate(inputs)
             if form is not None:
                 form.inputs = inputs
+                inputs.unread = any(f.detail in UNREAD or f.kind == "oversized-input" for f in form.findings)
 
         response = _Response(send, engine, scope, headers, path, ip, ref, inputs)
         try:
@@ -162,7 +166,7 @@ class WiqaMiddleware:
             app = scope.get("app")
             if not response.started and getattr(app, "debug", False) is True:
                 engine.debug_traceback(path, ip, ref)
-                if engine.mode == "block" and engine.hide_errors:
+                if engine.mode == "block" and engine.hide_errors and "error-leak" not in engine.eased_on(path):
                     await _send(send, *engine.error_response(ref))
             raise
         finally:
@@ -304,6 +308,8 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
     form_pairs: list[tuple[str, str]] = form.fields if form is not None else []
     too_large = size > limit and not is_multipart and refuses_big(
         content_type.decode("latin-1"), b"".join(m.get("body", b"")[:HEAD] for m in messages))
+    if state is not None:
+        state.unread = size > 0 and form is None and (size > limit or is_multipart)
     if size <= limit and not more and not is_multipart:
         raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
         parsed, form_pairs = _parse(raw, is_json, is_form, state)

@@ -59,7 +59,7 @@ _known_lock = threading.Lock()
 
 
 def _remember(key: str, inputs: context.RequestInputs) -> None:
-    if len(key) > _MAX_KNOWN_LENGTH or inputs.overflow or key in _known:
+    if len(key) > _MAX_KNOWN_LENGTH or inputs.overflow or inputs.unread or key in _known:
         return
     with _known_lock:
         _known[key] = None
@@ -72,17 +72,15 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     """Judged by the Rust engine (the same one wiqa-node uses): user text that changes the statement,
     or text read back from the database earlier in this request that does (second-order injection).
     The whole statement is judged, however long: a cap would let a padded value slip through."""
-    result = _engine.check_sql(sql, inputs.strings, dialect)
-    finding = Finding(*result) if result else None
-    if finding is None and inputs.stored:
-        finding = stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect)))
+    finding, clean = inputs.first_of(
+        lambda: _as_finding(_engine.check_sql(sql, inputs.strings, dialect)),
+        lambda: stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect))))
     # a user who types ' or "select" shares those with most statements. The same text already passed in a request
     # without them, so they did not write it.
     key = f"{dialect} {sql}"
-    if finding is None:
+    if clean:
         _remember(key, inputs)
-        return []
-    return [] if key in _known else [finding]
+    return [] if finding is None or key in _known else [finding]
 
 
 def _as_finding(result: _engine.Result) -> Finding | None:

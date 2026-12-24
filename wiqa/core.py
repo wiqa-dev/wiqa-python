@@ -6,6 +6,7 @@ the blocked response and the ban list live here once.
 """
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 import logging
@@ -56,12 +57,13 @@ LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before 
 
 
 class RequestState:
-    __slots__ = ("engine", "path", "ip", "attacked", "safe_body", "_reference")
+    __slots__ = ("engine", "path", "ip", "attacked", "safe_body", "unread", "_reference")
 
     def __init__(self, engine, path, ip, attacked=False):
         self.engine, self.path, self.ip = engine, path, ip
         self.attacked = attacked
         self.safe_body = False
+        self.unread = False  # the body was passed on without being judged
         self._reference = None
 
     def __str__(self):
@@ -113,6 +115,7 @@ class Engine:
         mass_assignment: str = "log",
         internal_hosts: Iterable[str] | None = None,
         html_fields: Mapping[str, Iterable[str]] | None = None,
+        paths: Mapping[str, str | Iterable[str]] | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -144,9 +147,38 @@ class Engine:
         self.mass_assignment = mass_assignment
         self.internal_hosts = allow.normalize_internal_hosts(internal_hosts)
         self.allows_html = allow.html_rule(html_fields)
+        self.path_rule = allow.path_rules(paths)
+        self.spared = False  # True for the engine that only watches, see at()
+        self._watching: Engine | None = None
         self._warned: set[str] = set()
         if guard_queries:
             install_guards()
+
+    # ---- settings for one path ----
+
+    def at(self, path: str) -> Engine:
+        """The engine for one path: this one, or on a path set to "monitor" the same one refusing nothing and counting nobody."""
+        rule = self.path_rule(path) if self.mode == "block" else None
+        if rule is None or not rule.monitor:
+            return self
+        if self._watching is None:
+            watching = copy.copy(self)  # the same bans, logger and files
+            watching.mode, watching.spared = "monitor", True
+            self._watching = watching
+        return self._watching
+
+    def eased_on(self, path: str) -> frozenset[str]:
+        """The names of the checks that only log on this path."""
+        rule = self.path_rule(path)
+        return rule.kinds if rule else frozenset()
+
+    def refused(self, findings: list[Finding], path: str, ip: str | None, ref: str) -> list[Finding]:
+        """The findings that count here. Those of a check turned off for this path are logged and left out."""
+        eased = self.eased_on(path) if findings else frozenset()
+        for finding in findings if eased else ():
+            if allow.spares(eased, finding):
+                self._log_event(finding, path, ip, ref)
+        return [f for f in findings if not allow.spares(eased, f)] if eased else findings
 
     # ---- request facts ----
 
@@ -195,7 +227,7 @@ class Engine:
         finding = cross_site_module.check(method, headers, self.trusted_origins)
         if finding is None:
             return None
-        if self.cross_site == "block" and self.mode == "block":
+        if self.cross_site == "block" and self.mode == "block" and finding.kind not in self.eased_on(path):
             return finding
         self._log_event(finding, path, ip, ref)
         return None
@@ -217,10 +249,12 @@ class Engine:
         inputs.report = report
         inputs.mass_assignment = self.mass_assignment
         inputs.internal_hosts = self.internal_hosts
+        inputs.eased = self.eased_on(path)
         if isinstance(ref, RequestState):
             inputs.notice = ref.notice
             inputs.allows = ref.allows
             inputs.warn = ref.warn
+            inputs.unread = ref.unread
         else:
             inputs.notice = lambda finding: self.notice(finding, path, ip, ref)
             inputs.allows = lambda finding: self.allows_html(path, finding)
@@ -233,6 +267,8 @@ class Engine:
             inputs.warn = warn
         if inputs.overflow:
             finding = Finding("oversized-input", "request", inputs.overflow)
+            if not self.refused([finding], path, ip, ref):
+                return None
             report(finding)
             return finding
         return None
@@ -272,7 +308,7 @@ class Engine:
     @context.harmless()
     def record_attack(self, ip: str | None, path: str, ref: str) -> None:
         """One request with findings finished: count a strike and log when it starts a ban."""
-        if self.bans.strike(ip):
+        if not self.spared and self.bans.strike(ip):
             minutes = round(self.bans.seconds / 60)
             action = "banned" if self.mode == "block" else "would-ban"
             self.logger.warning("wiqa %s %s ip=%s minutes=%s ref=%s (after %s attacks)",
@@ -302,7 +338,7 @@ class Engine:
         return f"{ip} {path} {account}" if account else f"{ip} {path}"
 
     def login_locked_seconds(self, ip: str | None, path: str, login_attempt: bool, account: str = "") -> float:
-        if not login_attempt or self.mode != "block":
+        if not login_attempt or self.mode != "block" or "brute-force" in self.eased_on(path):
             return 0.0
         return max(self.logins.remaining(ip, self.login_key(ip, path, account)),
                    self.login_sprays.remaining(ip, self.login_key(ip, path)))
@@ -345,7 +381,7 @@ class Engine:
         if detail is None:
             return False
         self._log_event(Finding("error-leak", path, detail), path, ip, ref)
-        return self.mode == "block" and self.hide_errors
+        return self.mode == "block" and self.hide_errors and "error-leak" not in self.eased_on(path)
 
     def debug_traceback(self, path: str, ip: str | None, ref: str) -> None:
         """An exception reached the framework's debug page (Starlette debug=True)."""

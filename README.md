@@ -10,17 +10,13 @@ Wiqa is an open-source security layer that runs *inside* your app, not in front 
 
 This repository is the Python library for **FastAPI, Starlette, Flask and Django** (any ASGI or WSGI app), with **MongoDB** (pymongo, Motor) and **SQL through SQLAlchemy, the Django ORM, psycopg, asyncpg, PyMySQL, mysqlclient, mysql-connector-python, aiomysql, sqlite3 or aiosqlite**. The checks run in the same Rust engine as [wiqa-node](https://github.com/wiqa-dev/wiqa-node), so both libraries give the same answer for the same input. Website: [wiqa.shift-agency.net](https://wiqa.shift-agency.net) · [العربي ↓](#بالعربي)
 
-> Early release (v0.12). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
+> Early release (v0.13). Read [What it does not do](#what-it-does-not-do-yet) before relying on it.
 
-### New in 0.12
+### New in 0.13
 
-- Someone else's record is caught when it comes back through a `JOIN`, a `WITH` or a subquery too, and when one statement holds several owned tables.
-- XML external entities in every way `lxml` reads a document, piece by piece too.
-- Ready wheels for Alpine Linux.
-- Fewer ordinary requests refused: checked lists of numbers or columns in SQL (`?ids=1,2,3`, `?sort=price,name`), typed JSON (`{"$oid": ...}`), OData (`?$top=10`), and a sentence that quotes a local URL.
-- A very long text inside an `INSERT` or `UPDATE` no longer slows the check down, and a privileged field such as `role` is seen behind a function or a cast.
-- A refusal inside an async client (`httpx.AsyncClient`) answers 403, not 500.
-- The log says so when `owned_by` is set and `set_user` is never called.
+- `paths`: one path can be watched only (`"monitor"`), or spared one check, while the rest of the app stays in `block`.
+- Someone else's record is caught when the statement names it through `OR`, `BETWEEN` or a `CAST` too.
+- SQL is read by the rules of the server it goes to: a backslash inside `"..."` on MySQL, `E'...'` and `#>>` on PostgreSQL. Text could hide behind these before.
 
 **Updating:** `pip install -U wiqa`, then restart the app. Your code stays as it is. All changes: [releases](https://github.com/wiqa-dev/wiqa-python/releases).
 
@@ -105,6 +101,7 @@ That is all. The database guards install themselves for whichever drivers are pr
 - `bans_file="/var/lib/wiqa/bans"`: bans are written there, so they survive a restart and hold in every worker that uses the same file.
 - `internal_hosts=["10.0.0.5:9100"]`: internal services users may name, exactly. Passes only when the user sent the address alone; a URL to it is still judged.
 - `html_fields={"/admin/posts/*": ["content", "blocks.html"]}`: body fields that hold HTML on purpose, by path (`*` is one part of it). Skips the XSS check only, so clean the HTML before showing it.
+- `paths={"/webhooks/github": "monitor", "/admin/posts/*": ["xss"]}`: on the first path nothing is refused and everything is still logged; on the second only the XSS check just logs, and every other check still refuses. The path has to be written exactly as declared (one final `/` is ignored, `*` is exactly one part): `//`, `..` or upper case do not get the exception. A mistake in a path or in the name of a check stops the app at start. These findings ban nobody, and a path set to `"monitor"` also answers banned addresses. The names are the kinds you see in the log.
 - `max_body=8_000_000`: the largest JSON or form body that is read and judged. A bigger one is reported as `oversized-input` (and refused in `block`).
 
 ### What a blocked user sees
@@ -229,7 +226,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 708 tests
+.venv/bin/python -m pytest -q            # 777 tests
 ```
 
 ## What it does not do (yet)
@@ -239,7 +236,7 @@ python -m venv .venv
 - With WSGI (Flask, Django), an answer sent as a generator is guarded while it is made. A refusal after its first piece was sent stops the query, but the status is already on its way, so the visitor gets a cut answer instead of a 403.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
-- IDOR in SQL needs `sql=True`. Joined tables, `WITH` and subqueries whose rows are returned are checked; a record that only decides which other rows are returned (`WHERE order_id IN (SELECT id FROM orders WHERE id = %s)`) is not, nor is one an aggregate reaches after its first `$match`. A condition on another joined table that rows have to meet (`JOIN members m ON m.order_id = o.id AND m.user_id = ?`) counts as the app's own check when its column has the owner's name. Only a condition every row has to meet, written with `=`, `IN` or `= ANY`, names a record: `OR`, `BETWEEN`, `LIKE` and a `CAST` around the id are not read, so filter by the owner there.
+- IDOR in SQL needs `sql=True`. Joined tables, `WITH` and subqueries whose rows are returned are checked; a record that only decides which other rows are returned (`WHERE order_id IN (SELECT id FROM orders WHERE id = %s)`) is not, nor is one an aggregate reaches after its first `$match`. A condition on another joined table that rows have to meet (`JOIN members m ON m.order_id = o.id AND m.user_id = ?`) counts as the app's own check when its column has the owner's name. A record is named by `=`, `IN`, `= ANY` or `BETWEEN` (its two ends), also in an arm of an `OR` and with a `CAST` around the id. `LIKE`, `<`, `>` and anything worked out from the id (`id + 0`) are not read, so filter by the owner there.
 - A text without spaces that is a regular expression with a nested quantifier (`(a+)+`) is refused in block mode wherever it is sent, a comment on a programming forum included. Inside a sentence it passes.
 - The user's text that is only an internal address (`127.0.0.1`), while the same request makes the app call a service on that address: the call is refused, unless you list the service in `internal_hosts`. A sentence that quotes a full URL on another port (`it fails at http://127.0.0.1:3000/x`) passes.
 - SSRF: the host the user sent is checked after DNS, and redirects that `requests`, `httpx`, `aiohttp`, `urllib3` and `urllib` follow are checked hop by hop, so a public URL that redirects to an internal address is stopped. Redirects in other HTTP clients, and clients with a network stack of their own (`pycurl`), are not hooked. Hosts in `Referer`/`User-Agent` are never treated as user-chosen.

@@ -11,6 +11,6 @@ __all__ = [
     "Finding", "WiqaBlocked", "WiqaMiddleware", "WiqaWSGIMiddleware", "explain", "install_guards", "owned_by", "set_user",
     "regex_risk", "scan_form", "scan_json", "scan_query", "xss_risk",
 ]
-__version__ = "0.12.2"
+__version__ = "0.13.0"
 
 driver_guard.install_connects()

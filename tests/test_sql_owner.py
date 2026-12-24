@@ -56,6 +56,30 @@ def test_someone_elses_record_is_not_touched(sql, params):
     assert db.execute("select sum(total) from orders").fetchone() == (60,)
 
 
+@pytest.mark.parametrize("sql,params", [
+    ("select * from orders where id = ? or total = ?", (2, 999)), ("select * from orders where total = ? or (id = ? and total > 1)", (999, 2)),
+    ("select * from orders where total > 0 and (id = ? or id = ?)", (1, 2)), ("select * from orders where cast(id as text) = ?", ("2",)),
+    ("select * from orders o where ? = cast(o.id as varchar(20))", ("2",)), ("select * from orders where id = cast(? as integer)", ("2",)),
+    ("select * from orders where id between ? and ?", (2, 2)), ("select * from orders where id between ? and ?", (1, 2)),
+    ("select * from orders where id = :a or id = :b", {"a": 1, "b": 2}), ("select * from orders where id = cast(? as integer)", ("2abc",)),
+    ("select * from orders where " + "id = ? or " * 40 + "id = ?", (1,) * 40 + (2,)),
+])
+def test_someone_elses_record_named_by_or_cast_or_between(sql, params):
+    assert as_ali({"ids": [1, 2, "2abc"]}, lambda: database().execute(sql, params)) == "idor"
+
+
+@pytest.mark.parametrize("sql,params", [
+    ("select * from orders where id = ? or total = ?", (1, 999)), ("select * from orders where id = ? or owner_id = ?", (2, "ali")),
+    ("select * from orders where cast(id as text) = ?", ("3",)), ("select * from orders where id between ? and ?", (1, 1)),
+    ("select * from orders where not (id = ? or total = 1)", (2,)), ("select * from orders where id not between ? and ?", (2, 2)),
+    ("select * from orders where id = ? and (id = ? or total = 10)", (1, 2)),
+    # rows of others the app shows on purpose
+    ("select * from orders where owner_id = ? or total = 1", ("sara",)), ("select * from orders where owner_id = ? or owner_id = ?", ("sara", "ali")),
+])
+def test_own_records_named_by_or_cast_or_between(sql, params):
+    assert isinstance(as_ali({"ids": [1, 2, 3], "ownerId": "sara"}, lambda: database().execute(sql, params).fetchall()), list)
+
+
 def test_executemany_is_judged_for_every_row():
     db = database()
     assert as_ali({"ids": [1, 2]}, lambda: db.executemany("delete from orders where id = ?", [(1,), (2,)])) == "idor"
