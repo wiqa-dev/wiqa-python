@@ -19,7 +19,7 @@ from . import context
 from .detect import Finding
 
 _STRIPPED = re.compile(r"[\t\n\r]")  # browsers drop these anywhere in a URL
-_EDGES = re.compile(r"^[\x00- ]+|[\x00- ]+$")  # and these at both ends
+_EDGES = "".join(map(chr, range(0x21)))  # and these at both ends
 _SCRIPT_SCHEMES = ("javascript", "data", "vbscript")
 MIN_HOST_TEXT = 3
 _SLASHES = re.compile(r"^/{2,}")
@@ -28,7 +28,7 @@ _SPECIAL = re.compile(r"^(https?):(/*)(.*)$", re.IGNORECASE | re.DOTALL)
 
 def as_browser(location: str) -> str:
     """The address the way a browser reads it: what it strips, and \\ read as / for web addresses."""
-    return _EDGES.sub("", _STRIPPED.sub("", str(location))).replace("\\", "/")
+    return _STRIPPED.sub("", str(location)).strip(_EDGES).replace("\\", "/")
 
 
 def normalize_hosts(hosts: Iterable[str] | None) -> list[str]:

@@ -181,10 +181,10 @@ def check_cmd_list(argv: list[str], inputs: context.RequestInputs) -> list[Findi
     list2cmdline escapes a " as \", which cmd.exe does not understand, so a user's quote next to & | < >
     ends the quoting even though the raw text no longer appears in the joined line.
     """
-    for arg in argv:
-        for user in _shell_candidates(inputs, True):
-            if user in arg and '"' in user and any(ch in WINDOWS_META for ch in user):
-                return [Finding("command-injection", "shell", "quote-breakout")]
+    whole = "\0".join(argv)
+    for user in _shell_candidates(inputs, True):
+        if '"' in user and any(ch in WINDOWS_META for ch in user) and user in whole:
+            return [Finding("command-injection", "shell", "quote-breakout")]
     return check_shell(subprocess.list2cmdline(argv), inputs, windows=True)
 
 

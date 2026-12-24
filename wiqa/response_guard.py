@@ -34,19 +34,22 @@ _RESPONSE_NAMES = frozenset(("location", "set-cookie", "access-control-allow-ori
 _SESSION_COOKIE = re.compile(r"sess|token|auth|jwt|sid|login|remember", re.IGNORECASE)
 
 
+_MAX_VARIABLES = 8
+
+
 def _entries(body: Any) -> list[tuple[Any, Any]]:
     """Login forms are often nested one level ({"user": {"email", "password"}}) or sent as GraphQL
     variables ({"query", "variables": {"input": {"email", "password"}}}), so those levels count too."""
     out: list[tuple[Any, Any]] = []
 
-    def take(node: dict, levels: int) -> None:
+    def take(node: dict, levels: int, depth: int) -> None:
         for key, value in node.items():
             out.append((key, value))
             if levels > 0 and isinstance(value, dict):
-                take(value, levels if key == "variables" else levels - 1)
+                take(value, levels if key == "variables" and depth < _MAX_VARIABLES else levels - 1, depth + 1)
 
     if isinstance(body, dict):
-        take(body, 2)
+        take(body, 2, 0)
     return out
 
 

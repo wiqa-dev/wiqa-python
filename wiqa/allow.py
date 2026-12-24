@@ -29,7 +29,7 @@ def _segments(path: str) -> list[str]:
 
 def _field_path(key: str) -> str:
     """"blocks[2].html", "blocks[2][html]" and "blocks.html" name the same field."""
-    return re.sub(r"\[([^\]]+)\]", r".\1", re.sub(r"\[[0-9]*\]", "", key))
+    return re.sub(r"\[([^\[\]]+)\]", r".\1", re.sub(r"\[[0-9]*\]", "", key))
 
 
 def html_rule(fields: Mapping[str, Iterable[str]] | None) -> Callable[[str, Finding], bool]:

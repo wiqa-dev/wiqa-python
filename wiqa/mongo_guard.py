@@ -51,6 +51,10 @@ def check(spec: Any, inputs: context.RequestInputs, location: str) -> list[Findi
     return list(found.values())
 
 
+def _sent(text: str, inputs: context.RequestInputs) -> bool:
+    return text in inputs.derived("string-set", frozenset)
+
+
 def _scan(node: Any, inputs: context.RequestInputs, depth: int, count: list[int]) -> Iterator[tuple[str, str]]:
     count[0] += 1
     if depth > MAX_DEPTH or count[0] > MAX_NODES:
@@ -62,7 +66,7 @@ def _scan(node: Any, inputs: context.RequestInputs, depth: int, count: list[int]
         for key, value in node.items():
             if not isinstance(key, str):
                 continue
-            if key.startswith("$") and key in inputs.strings:
+            if key.startswith("$") and _sent(key, inputs):
                 yield ("nosql-injection", key)
             if key in JS_OPERATORS and _js_has_user_text(value, inputs):
                 yield ("js-injection", key)
@@ -89,7 +93,7 @@ def _pattern_text(value: Any) -> str | None:
 
 
 def _is_risky_user_regex(pattern: str | None, inputs: context.RequestInputs) -> bool:
-    return pattern is not None and pattern in inputs.strings and regex_risk(pattern)
+    return pattern is not None and _sent(pattern, inputs) and regex_risk(pattern)
 
 
 def _js_has_user_text(value: Any, inputs: context.RequestInputs) -> bool:

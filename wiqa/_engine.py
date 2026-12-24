@@ -150,19 +150,28 @@ def _result(line: str) -> Result:
     return kind, location, detail
 
 
+# With thousands of values the engine, which looks for all of them at once, is quicker than one search for each.
+_ONE_BY_ONE = 4_000_000  # values times characters of text
+
+
+def _present(text: str, users: Iterable[str]) -> list[str]:
+    users = [u for u in users if u and len(u) <= len(text)]
+    return users if len(users) * len(text) > _ONE_BY_ONE else [u for u in users if u in text]
+
+
 # Keep the existing guarded SQL call and fault behavior, including ordinary ASCII words.
 _SQL_MAY_MATTER = re.compile(r"""['"`;()=<>|&+\-*/#%,]|[A-Za-z]""")
 
 
 def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
     # only text that appears in the statement can change it
-    hits = [u for u in users if u and u in sql and _SQL_MAY_MATTER.search(u)]
+    hits = [u for u in _present(sql, users) if _SQL_MAY_MATTER.search(u)]
     return _result(call(OP_SQL, [sql, dialect, *hits])) if hits else None
 
 
 def check_template(source: str, users: Iterable[str], syntax: str) -> Result:
     """User text that is code in a template. syntax: jinja, mako, ejs, handlebars, pug, lodash."""
-    hits = [u for u in users if len(u) > 1 and u in source]
+    hits = [u for u in _present(source, users) if len(u) > 1]
     return _result(call(OP_TEMPLATE, [source, syntax, *hits])) if hits else None
 
 
@@ -178,17 +187,19 @@ def records_of(sql: str, dialect: str, table: str) -> list[tuple[str, list[str],
 
 
 def check_shell(command: str, users: Iterable[str], windows: bool) -> Result:
-    hits = [u for u in users if u and u in command]
+    hits = _present(command, users)
     return _result(call(OP_SHELL, [command, "1" if windows else "0", *hits])) if hits else None
 
 
 def check_argv(argv: list[str], users: Iterable[str]) -> Result:
-    hits = [u for u in users if u and any(u in a for a in argv)]
+    given = set(argv)  # only a whole argument can be an option the user chose
+    hits = [u for u in users if u and u in given]
     return _result(call(OP_ARGV, [len(argv), *argv, *hits])) if hits else None
 
 
 def check_path(path: str, users: Iterable[str]) -> Result:
-    hits = [u for u in users if u and (u in path or "%" in u)]  # percent-encoded values are compared decoded
+    users = list(users)  # percent-encoded values are compared decoded
+    hits = list(dict.fromkeys([*_present(path, users), *(u for u in users if "%" in u)]))
     return _result(call(OP_PATH, [path, *hits])) if hits else None
 
 
