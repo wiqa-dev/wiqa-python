@@ -10,7 +10,6 @@ import ipaddress
 import json
 import logging
 import secrets
-import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
@@ -107,7 +106,6 @@ class Engine:
         self.mass_assignment = mass_assignment
         self.internal_hosts = allow.normalize_internal_hosts(internal_hosts)
         self.allows_html = allow.html_rule(html_fields)
-        self._events_lock = threading.Lock()
         self._warned: set[str] = set()
         if guard_queries:
             install_guards()
@@ -144,6 +142,7 @@ class Engine:
     def new_reference() -> str:
         return secrets.token_hex(4)
 
+    @context.harmless(list)
     def scan_request(self, query_pairs: list[tuple[str, str]], body: Any,
                      form_pairs: list[tuple[str, str]], path: str = "/") -> list[Finding]:
         findings = scan_query(query_pairs)
@@ -152,6 +151,7 @@ class Engine:
         findings.extend(scan_form(form_pairs))
         return [f for f in findings if not self.allows_html(path, f)]
 
+    @context.harmless()
     def cross_site_check(self, method: str, headers: Mapping[str, str], path: str, ip: str | None,
                          ref: str) -> Finding | None:
         """A forged cross-site request. Returned only when it must be blocked; otherwise just logged."""
@@ -165,6 +165,15 @@ class Engine:
         self._log_event(finding, path, ip, ref)
         return None
 
+    def collect(self, query_pairs: Any, body: Any, form_pairs: Any, path: str, headers: Any) -> context.RequestInputs:
+        """What the user sent, for the hooks."""
+        return self._collect(query_pairs, body, form_pairs, path, headers) or context.RequestInputs(path=path)
+
+    @context.harmless()
+    def _collect(self, *args: Any) -> context.RequestInputs:
+        return context.collect(*args)
+
+    @context.harmless()
     def prepare(self, inputs: context.RequestInputs, report: Callable[[Finding], None], path: str,
                 ip: str | None, ref: str) -> Finding | None:
         """Set up the per-request record. Returns the oversized-input finding when the request could
@@ -189,6 +198,7 @@ class Engine:
             return finding
         return None
 
+    @context.harmless(bool)
     def redirect_blocked(self, location: str | None, inputs: context.RequestInputs | None) -> bool:
         """An open redirect in the response. True when the response must be replaced (block mode)."""
         return redirect.inspect(location, inputs, self.redirect_hosts)
@@ -202,13 +212,13 @@ class Engine:
                            "kind": kind, "detail": detail, "path": path[:300], "ip": ip or "-", "ref": ref},
                           ensure_ascii=False)
         try:
-            with self._events_lock, open(self.events_file, "a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+            ban.append(self.events_file, line + "\n")
         except OSError as error:  # a full disk must not take the app down
             self.logger.error("wiqa: cannot write events_file %s: %s", self.events_file, error)
 
     # ---- outcomes ----
 
+    @context.harmless()
     def report(self, finding: Finding, path: str, ip: str | None, ref: str) -> None:
         text = explain(finding)
         self.logger.warning(
@@ -220,6 +230,7 @@ class Engine:
         if self.on_finding is not None:
             self.on_finding(finding, path)
 
+    @context.harmless()
     def record_attack(self, ip: str | None, path: str, ref: str) -> None:
         """One request with findings finished: count a strike and log when it starts a ban."""
         if self.bans.strike(ip):
@@ -257,6 +268,7 @@ class Engine:
         return max(self.logins.remaining(ip, self.login_key(ip, path, account)),
                    self.login_sprays.remaining(ip, self.login_key(ip, path)))
 
+    @context.harmless()
     def record_login(self, ip: str | None, path: str, status: int, ref: str, account: str = "") -> None:
         """A login attempt finished with this status.
 
@@ -287,6 +299,7 @@ class Engine:
 
     # ---- error leaks and settings ----
 
+    @context.harmless(bool)
     def leaked_error(self, body: bytes, path: str, ip: str | None, ref: str) -> bool:
         """Log a 5xx body that shows internals. True when it must be replaced (block mode)."""
         detail = response_guard.leak_detail(body)
@@ -302,6 +315,7 @@ class Engine:
     def error_response(self, ref: str) -> tuple[int, list[tuple[str, str]], bytes]:
         return self._json(ERROR_STATUS, {"detail": DEFAULT_ERROR_MESSAGE, "error": "server_error", "reference": ref})
 
+    @context.harmless()
     def check_settings(self, headers: list[tuple[str, str]], https: bool, app: Any, path: str) -> None:
         """Warn once per process about risky cookies, CORS and DEBUG."""
         for key, detail in response_guard.header_warnings(headers, https) + response_guard.debug_warnings(app):
@@ -309,6 +323,7 @@ class Engine:
                 self._warned.add(key)
                 self._log_event(Finding("misconfig", path, detail), path, None, "-")
 
+    @context.harmless()
     def notice(self, finding: Finding, path: str, ip: str | None, ref: str) -> None:
         """A weakness in the app's code: logged once per process per place, never blocked."""
         key = f"{finding.kind}|{finding.location}|{finding.detail}"

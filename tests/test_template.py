@@ -83,6 +83,8 @@ def test_xml_with_an_external_entity():
     for data in (XXE, XXE.encode(), XXE.replace('version="1.0"', 'version="1.0" encoding="utf-16"').encode("utf-16")):
         assert send("x", lambda _n, d=data: etree.fromstring(d)) == "xml-external-entity"
     assert send("x", lambda _n: etree.parse(io.BytesIO(XXE.encode()))) == "xml-external-entity"
+    assert send("x", lambda _n: etree.fromstring(text=XXE.encode())) == "xml-external-entity"
+    assert etree.fromstring(text=b"<a/>").tag == "a" and etree.fromstringlist(strings=["<a/>"]).tag == "a"
     ordinary = b'<!DOCTYPE a [<!ENTITY ns "http://www.w3.org/2000/svg">]><a>text</a>'
     assert send("x", lambda _n: etree.parse(io.BytesIO(ordinary)).getroot().text) == "text"
     assert send("x", lambda _n: etree.fromstring(ordinary).text) == "text"

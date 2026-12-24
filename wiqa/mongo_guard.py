@@ -42,6 +42,7 @@ CURSOR_METHODS = ("next", "__next__", "__anext__", "to_list")
 _PATCHED = "_wiqa_patched"
 
 
+@context.harmless(list)
 def check(spec: Any, inputs: context.RequestInputs, location: str) -> list[Finding]:
     """Findings for one query document (filter, update or pipeline) given what the user sent."""
     found: dict[tuple[str, str], Finding] = {}
@@ -98,6 +99,7 @@ def _js_has_user_text(value: Any, inputs: context.RequestInputs) -> bool:
     return any(len(s) >= MIN_JS_TAINT_LEN and s in code for s in inputs.strings)
 
 
+@context.harmless()
 def _guard(collection: Any, method: str, signature: inspect.Signature, args: tuple, kwargs: dict) -> dict | None:
     """Injection checks on the query documents; returns the call's arguments (for the IDOR check) or None."""
     inputs = context.current()
@@ -137,6 +139,7 @@ def _operations(bound: dict) -> list[Any]:
     return list(requests) if isinstance(requests, (list, tuple)) else []
 
 
+@context.harmless(list)
 def _plans(collection: Any, method: str, bound: dict | None) -> list[tuple[idor.MongoPlan, Any]]:
     """The ownership checks around one call, each with the filter it is about."""
     if bound is None:
@@ -177,6 +180,7 @@ def _hidden_owners(plan: idor.MongoPlan, spec: Any, docs: list[Any], options: di
     return spec, not plan.many, {} if plan.many else options
 
 
+@context.harmless()
 def _judge(collection: Any, plan: idor.MongoPlan, spec: Any, docs: Iterable[Any], options: dict | None = None) -> None:
     """Judge records that were read, fetching the owners first when the app's projection left them out."""
     docs = [doc for doc in docs if isinstance(doc, dict)]
@@ -191,6 +195,7 @@ def _judge(collection: Any, plan: idor.MongoPlan, spec: Any, docs: Iterable[Any]
         idor.mongo_check_doc(plan, doc)
 
 
+@context.harmless()
 async def _judge_async(collection: Any, plan: idor.MongoPlan, spec: Any, docs: Iterable[Any], options: dict | None = None) -> None:
     docs = [doc for doc in docs if isinstance(doc, dict)]
     hidden = [doc for doc in docs if idor.owner_hidden(plan, doc)]

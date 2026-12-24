@@ -164,7 +164,7 @@ def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
 
 def check_template(source: str, users: Iterable[str], syntax: str) -> Result:
     """User text that is code in a template. syntax: jinja, mako, ejs, handlebars, pug, lodash."""
-    hits = [u for u in users if len(u) > 2 and u in source]
+    hits = [u for u in users if len(u) > 1 and u in source]
     return _result(call(OP_TEMPLATE, [source, syntax, *hits])) if hits else None
 
 

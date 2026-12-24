@@ -118,7 +118,7 @@ class WiqaWSGIMiddleware:
         token = None
         if engine.guard_queries:
             raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
-            inputs = context.collect(query_pairs, body, form_pairs, path, raw_headers)
+            inputs = engine.collect(query_pairs, body, form_pairs, path, raw_headers)
 
             def report(finding: Finding) -> None:
                 nonlocal attacked
@@ -307,6 +307,8 @@ def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_
     text of any other body. A JSON or form body over max_body is not judged and too_large is True. A
     multipart body over max_upload is judged piece by piece as the app reads it.
     """
+    from .middleware import HEAD, _parse, refuses_big  # local: one parser for both middlewares
+
     content_type = environ.get("CONTENT_TYPE", "").lower()
     is_json = "json" in content_type
     is_form = "application/x-www-form-urlencoded" in content_type
@@ -327,11 +329,14 @@ def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_
         if len(raw) > limit:
             rest = _Rejoined(raw, stream)
             environ["wsgi.input"] = _Judged(rest, form, None) if form is not None else rest
-            return None, [], form, is_json or is_form
+            return None, [], form, not is_multipart and refuses_big(content_type, raw)
     elif length > limit:
         if form is not None:
             environ["wsgi.input"] = _Judged(stream, form, length)
-        return None, [], form, is_json or is_form
+            return None, [], form, False
+        head = stream.read(min(HEAD, length))
+        environ["wsgi.input"] = _Rejoined(head, stream)
+        return None, [], form, not is_multipart and refuses_big(content_type, head)
     else:
         raw = stream.read(length)
     environ["wsgi.input"] = io.BytesIO(raw)
@@ -339,8 +344,6 @@ def _buffer_body(environ: Environ, max_body: int, max_upload: int = DEFAULT_MAX_
     if form is not None:
         form.feed(raw, last=True)
         return None, form.fields, form, False
-    from .middleware import _parse  # local: one parser for both middlewares
-
     return *_parse(raw, is_json, is_form), None, False
 
 
@@ -400,6 +403,11 @@ class _Rejoined(io.RawIOBase):
         if line.endswith(b"\n") or (size is not None and 0 <= size <= len(line)):
             return line
         return line + self._rest.readline(-1 if size is None or size < 0 else size - len(line))
+
+    def readinto(self, buffer: Any) -> int:  # type: ignore[override]
+        piece = self._head.read(len(buffer)) or self._rest.read(len(buffer))
+        buffer[:len(piece)] = piece
+        return len(piece)
 
 
 def _respond(start_response: StartResponse, status: int, headers: list[tuple[str, str]],

@@ -21,6 +21,7 @@ _EXTERNAL = re.compile(r"<!ENTITY\s+(?:%\s+)?[^\s>]+\s+(?:SYSTEM|PUBLIC)\s")
 _LXML = ("fromstring", "XML", "fromstringlist", "parse", "iterparse")
 
 
+@context.harmless()
 def check(source: Any, syntax: str, name: str) -> None:
     inputs = context.current()
     if inputs is None or inputs.admin or not isinstance(source, str):
@@ -34,12 +35,15 @@ def _watched(original: Callable[..., Any], syntax: str, name: str, keyword: str)
     @functools.wraps(original)
     def guarded(self: Any, *args: Any, **kwargs: Any) -> Any:
         source = args[0] if args else kwargs.get(keyword)
+        if name == "django.template" and (args[1:2] or [kwargs.get("origin")])[0] is not None:
+            source = None  # a template file of the app's own, not text put together during the request
         check(source.decode("utf-8", "replace") if isinstance(source, bytes) else source, syntax, name)
         return original(self, *args, **kwargs)
     guarded._wiqa = True  # type: ignore[attr-defined]
     return guarded
 
 
+@context.harmless(bool)
 def has_external_entity(data: Any) -> bool:
     if isinstance(data, (bytes, bytearray)):
         # an XML parser reads UTF-16 as well: without its zero bytes the ASCII part of it is plain text
@@ -68,12 +72,13 @@ def _watched_xml(original: Callable[..., Any], name: str) -> Callable[..., Any]:
     from_file = name in ("parse", "iterparse")
 
     @functools.wraps(original)
-    def guarded(source: Any, *args: Any, **kwargs: Any) -> Any:
+    def guarded(*args: Any, **kwargs: Any) -> Any:
         inputs = context.current()
+        source = args[0] if args else next((kwargs[k] for k in ("text", "strings", "source") if k in kwargs), None)
         # parse("settings.xml") names a file of the app's own
         if inputs is not None and not (from_file and isinstance(source, (str, bytes))) and has_external_entity(_content(source)):
             inputs.handle(Finding("xml-external-entity", f"lxml.{name}", "external-entity"))
-        return original(source, *args, **kwargs)
+        return original(*args, **kwargs)
     guarded._wiqa = True  # type: ignore[attr-defined]
     return guarded
 

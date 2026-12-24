@@ -133,6 +133,7 @@ def check(host: Any, results: Iterable[Any], inputs: context.RequestInputs) -> l
     return []
 
 
+@context.harmless()
 def _report(host: Any, results: Any) -> None:
     inputs = context.current()
     if inputs is None or getattr(_local, "busy", False):
@@ -167,6 +168,7 @@ async def _create_connection(self: Any, protocol_factory: Any, host: Any = None,
     return await _original_create_connection(self, protocol_factory, host, port, *args, **kwargs)
 
 
+@context.harmless()
 def follow(source: Any, target: Any) -> None:
     """An HTTP client is about to follow a redirect from source to target (URLs or strings).
 

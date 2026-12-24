@@ -159,6 +159,7 @@ def column_values(sql: str, params: Any) -> list[tuple[str, Any]]:
 _WRITE = re.compile(r"^\s*(insert|replace|update)\b", re.IGNORECASE)
 
 
+@context.harmless()
 def check_sql(inputs: context.RequestInputs | None, sql: Any, params: Any) -> Finding | None:
     """A SQL write that stores a privileged value from the request, or None. params may be one set or
     a list of sets (executemany)."""
@@ -173,6 +174,7 @@ def check_sql(inputs: context.RequestInputs | None, sql: Any, params: Any) -> Fi
     return None
 
 
+@context.harmless()
 def check_document(inputs: context.RequestInputs | None, doc: Any, location: str) -> Finding | None:
     """A MongoDB write that stores a privileged value from the request, or None."""
     if not _enabled(inputs):
@@ -184,6 +186,7 @@ def check_document(inputs: context.RequestInputs | None, doc: Any, location: str
     return None
 
 
+@context.harmless()
 def check_fields(inputs: context.RequestInputs | None, fields: dict[str, Any], location: str) -> Finding | None:
     """An ORM write (Django model save, SQLAlchemy flush) given the field values it stores."""
     if not _enabled(inputs):

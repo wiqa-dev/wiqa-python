@@ -33,6 +33,7 @@ MYSQL_MODULES = ("MySQLdb.cursors", "mysql.connector.cursor", "mysql.connector.c
                  "mysql.connector.aio.cursor", "mysql.connector.aio.cursor_cext", "aiomysql.cursors")
 
 
+@context.harmless()
 def _check(query: Any, dialect: str, cursor: Any = None, params: Any = None) -> None:
     inputs = context.current()
     if inputs is None:
@@ -60,6 +61,7 @@ def _text(query: Any, cursor: Any) -> Any:
     return bytes(query).decode("utf-8", errors="replace") if isinstance(query, (bytes, bytearray)) else query
 
 
+@context.harmless(list)
 def _questions(query: Any, params: Any, dialect: str, style: str, cursor: Any, many: bool = False) -> list[Any]:
     """The ownership questions to ask before this call (sql_owner.py)."""
     if not idor.table_rules or context.current() is None:

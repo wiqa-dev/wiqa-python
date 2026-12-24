@@ -212,6 +212,7 @@ def _describe(user: str) -> str:
     return "structure-change"
 
 
+@context.harmless()
 def _check(args: Any, shell: bool) -> None:
     inputs = context.current()
     if inputs is None or getattr(_local, "busy", False):

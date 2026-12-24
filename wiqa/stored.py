@@ -41,6 +41,7 @@ def _keep(inputs: context.RequestInputs, text: str) -> None:
     inputs.cache["stored_chars"] = used + len(text)
 
 
+@context.harmless()
 def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
     """Keep the risky text found in a database result: rows, a document, or a list of them."""
     if inputs is None or result is None:
@@ -66,6 +67,7 @@ def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
     walk(result, 0)
 
 
+@context.harmless()
 def second_order(inputs: context.RequestInputs | None,
                  judge: Callable[[list[str]], Finding | None]) -> Finding | None:
     """The second-order finding for a statement or a command, or None. judge(values) -> Finding."""

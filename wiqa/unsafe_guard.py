@@ -50,6 +50,7 @@ def _busy() -> bool:
     return getattr(_local, "busy", False)
 
 
+@context.harmless()
 def _note(finding: Finding) -> None:
     """A weakness: through the request's engine when there is one, else straight to the wiqa logger once."""
     inputs = context.current()
@@ -101,6 +102,7 @@ def check_deserialize(data: Any, inputs: context.RequestInputs, kind: str) -> li
     return []
 
 
+@context.harmless()
 def _guard_deserialize(data: Any, kind: str) -> None:
     inputs = context.current()
     if inputs is None or _busy():
@@ -189,6 +191,7 @@ def check_hash(data: Any, inputs: context.RequestInputs, algorithm: str) -> list
     return []
 
 
+@context.harmless()
 def _guard_hash(data: Any, algorithm: str) -> None:
     inputs = context.current()
     if inputs is None or _busy() or not inputs.secrets or not isinstance(data, (bytes, bytearray, memoryview, str)):

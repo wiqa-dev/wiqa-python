@@ -18,6 +18,7 @@ Raw user values are never logged: only the kind, location, operator/class, clien
 from __future__ import annotations
 
 import json
+import re
 import logging
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
@@ -125,7 +126,7 @@ class WiqaMiddleware:
         inputs: context.RequestInputs | None = None
         token = None
         if engine.guard_queries:
-            inputs = context.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
+            inputs = engine.collect(query_pairs, body, form_pairs, path, scope.get("headers", []))
 
             def report(finding: Finding) -> None:
                 nonlocal attacked
@@ -264,8 +265,8 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
 
     Returns (receive, body, form_pairs, form, too_large). body is the parsed JSON, or the text of any
     other body (text/plain, XML, a missing content type: apps json.loads those too), or None.
-    A JSON or form body over max_body is not judged and too_large is True; another body over max_body is
-    passed on without being judged (binary data). What a multipart body holds beyond max_upload is judged
+    A JSON or form body over max_body is not judged and too_large is True (see refuses_big); another body over
+    max_body is passed on without being judged. What a multipart body holds beyond max_upload is judged
     piece by piece as the app receives it.
     """
     content_type = _content_type(scope)
@@ -296,7 +297,8 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
 
     parsed: Any = None
     form_pairs: list[tuple[str, str]] = form.fields if form is not None else []
-    too_large = size > limit and (is_json or is_form)
+    too_large = size > limit and not is_multipart and refuses_big(
+        content_type.decode("latin-1"), b"".join(m.get("body", b"")[:HEAD] for m in messages))
     if size <= limit and not more and not is_multipart:
         raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
         parsed, form_pairs = _parse(raw, is_json, is_form)
@@ -312,6 +314,31 @@ async def _buffer_body(scope: Scope, receive: Receive, max_body: int, max_upload
         return message
 
     return replay, parsed, form_pairs, form, too_large
+
+
+HEAD = 65_536  # of a big body, looked at to tell one JSON document from anything else
+_JSON_LINES = re.compile(r"ndjson|json-?lines|json-seq")
+
+
+def refuses_big(content_type: str, head: bytes) -> bool:
+    """A body over max_body: forms, and JSON whatever the header calls it (apps parse it anyway), are not let through
+    unread, because padding must never hide a payload. A big CSV, XML or NDJSON file is an ordinary import."""
+    kind = content_type.lower()
+    if "application/x-www-form-urlencoded" in kind or ("json" in kind and not _JSON_LINES.search(kind)):
+        return True
+    text = head[:HEAD].decode("utf-8", "replace").lstrip("\ufeff").lstrip()
+    if not text:
+        return bool(head)
+    if text[0] not in "{[":
+        return False
+    line, _, rest = text.partition("\n")
+    if not rest.strip():
+        return True
+    try:
+        json.loads(line)
+    except (ValueError, RecursionError):
+        return True
+    return False  # a line that is JSON by itself is one of many
 
 
 def _parse(raw: bytes, is_json: bool, is_form: bool) -> tuple[Any, list[tuple[str, str]]]:

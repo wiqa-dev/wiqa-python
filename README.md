@@ -217,7 +217,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 444 tests
+.venv/bin/python -m pytest -q            # 452 tests
 ```
 
 ## What it does not do (yet)
@@ -236,6 +236,7 @@ python -m venv .venv
 - A field that legitimately accepts HTML (a rich-text body) will be flagged by the request check until you name it in `html_fields`. Use `monitor` first and see.
 - The ReDoS check looks for nested quantifiers. It is a heuristic, not a full regex analyser.
 - Attacks and failed sign-ins are counted per process and in memory. Bans are too, unless you set `bans_file`. There is no general rate limiting.
+- In `monitor` mode a mistake of Wiqa's own never reaches your app: the check that failed is skipped and the log names it. In `block` mode that request fails instead, so an attack cannot get through by breaking a check.
 - It is not a replacement for fixing the code: type your Pydantic fields as `str`, use `re.escape()` on user text, and bind SQL parameters.
 
 ## Roadmap

@@ -249,6 +249,7 @@ def owner_hidden(plan: MongoPlan, doc: Any) -> bool:
     return isinstance(doc, dict) and plan.rule.field not in doc
 
 
+@context.harmless()
 def mongo_check_doc(plan: MongoPlan, doc: Any) -> None:
     inputs = context.current()
     if not checked(inputs) or not isinstance(doc, dict):
@@ -266,6 +267,7 @@ def mongo_projection(plan: MongoPlan) -> dict[str, int] | None:
 def _watch_sqlalchemy(model: Any, rule: Rule) -> None:
     from sqlalchemy import event, inspect as sa_inspect
 
+    @context.harmless()
     def on_load(target: Any, _context: Any) -> None:
         inputs = context.current()
         if not checked(inputs):
@@ -297,6 +299,7 @@ def _is_django_model(target: Any) -> bool:
 def _watch_django(model: Any, rule: Rule) -> None:
     from django.db.models.signals import post_init
 
+    @context.harmless()
     def on_init(sender: Any, instance: Any, **kwargs: Any) -> None:
         inputs = context.current()
         if not checked(inputs) or instance.pk is None:

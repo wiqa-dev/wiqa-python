@@ -58,6 +58,7 @@ class Question:
     params: Any
     inputs: context.RequestInputs = field(repr=False)
 
+    @context.harmless()
     def judge(self, rows: Iterable[dict]) -> None:
         rule = self.rule
         for row in rows:
@@ -87,6 +88,7 @@ class _Row(dict):
     __getattr__ = dict.get
 
 
+@context.harmless()
 def question(sql: Any, params: Any, dialect: str, style: str) -> Question | None:
     """style: how this driver writes parameters, "?" | "%s" | "$" | ":"."""
     inputs = context.current()

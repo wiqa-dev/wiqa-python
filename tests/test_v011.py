@@ -202,3 +202,81 @@ def test_an_event_loop_that_resolves_names_by_itself():
 def test_uvloop():
     uvloop = pytest.importorskip("uvloop")
     assert _reach_inside(uvloop.new_event_loop) == "ssrf"
+
+
+# ---------- big bodies ----------
+
+@pytest.mark.parametrize("kind,body,refused", [
+    ("application/xml", b'{"pad":"' + b"x" * 300_000 + b'","q":"<script>x</script>"}', True),
+    ("text/csv", b" " * 200_000 + b'["x"]', True),
+    ("application/json", b'{"pad":"' + b"x" * 300_000 + b'"}', True),
+    ("application/x-ndjson", b'{"a":1}\n' * 40_000, False),
+    ("text/csv", b"name,total\n" * 30_000, False),
+    ("application/xml", b"<a>" + b"x" * 300_000 + b"</a>", False),
+])
+def test_big_bodies(kind, body, refused):
+    flask = pytest.importorskip("flask")
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from wiqa import WiqaMiddleware
+
+    app = flask.Flask(__name__)
+    app.post("/")(lambda: str(len(flask.request.get_data())))
+    app.wsgi_app = WiqaWSGIMiddleware(app.wsgi_app, mode="block", max_body=100_000)
+    got = Client(app).post("/", data=body, content_type=kind, environ_base=PEER)
+
+    async def size(request):
+        return PlainTextResponse(str(len(await request.body())))
+    asgi = Starlette(routes=[Route("/", size, methods=["POST"])])
+    asgi.add_middleware(WiqaMiddleware, mode="block", max_body=100_000)
+    other = TestClient(asgi).post("/", content=body, headers={"content-type": kind})
+    want = 403 if refused else 200
+    assert (got.status_code, other.status_code) == (want, want)
+    if not refused:
+        assert got.text == other.text == str(len(body))
+
+
+# ---------- wiqa's own mistakes ----------
+
+@pytest.mark.parametrize("mode", ["monitor", "block"])
+def test_a_fault_of_wiqa_does_not_reach_the_app_in_monitor_mode(mode, monkeypatch):
+    import subprocess
+
+    from starlette.testclient import TestClient
+
+    from wiqa import WiqaMiddleware, _engine
+    fastapi = pytest.importorskip("fastapi")
+    flask = pytest.importorskip("flask")
+
+    def work(name):
+        db = sqlite3.connect(":memory:")
+        db.execute("create table t (a text)")
+        db.executemany("insert into t values (?)", ((v,) for v in (name, "b")))
+        rows = db.execute(f"select a from t where a = '{name}'").fetchall()
+        echo = subprocess.run(f"echo {name}", shell=True, capture_output=True, text=True).stdout.strip()
+        try:
+            open(f"./{name}.missing")
+        except FileNotFoundError:
+            return {"rows": len(rows), "echo": echo}
+
+    api, site = fastapi.FastAPI(), flask.Flask(__name__)
+    api.get("/")(lambda name: work(name))
+    site.get("/")(lambda: work(flask.request.args["name"]))
+    api.add_middleware(WiqaMiddleware, mode=mode)
+    site.wsgi_app = WiqaWSGIMiddleware(site.wsgi_app, mode=mode)
+    asgi, wsgi = TestClient(api, raise_server_exceptions=False), Client(site)
+
+    def ask():
+        return [asgi.get("/", params={"name": "mona"}).status_code, wsgi.get("/?name=mona", environ_base=PEER).status_code]
+    assert ask() == [200, 200]
+
+    def fail(*_args):
+        raise RuntimeError("an internal fault")
+    monkeypatch.setattr(_engine, "call", fail)
+    try:
+        assert ask() == ([200, 200] if mode == "monitor" else [500, 500])
+    except RuntimeError:
+        assert mode == "block"

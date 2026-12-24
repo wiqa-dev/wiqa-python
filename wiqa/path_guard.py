@@ -123,6 +123,7 @@ def _joined_escape(path: str, users: list[str]) -> Finding | None:
     return None
 
 
+@context.harmless()
 def _check(target: Any) -> None:
     if isinstance(target, int) or getattr(_local, "busy", False):
         return

@@ -68,10 +68,15 @@ class FormScan:
         """Judges a piece the app has not seen yet. Raises WiqaBlocked in block mode once the app runs."""
         if self.ended or not (piece or last):
             return
-        events = self.scan.push(piece) if piece else []
-        if last:
-            events += self.scan.finish()
+        try:
+            events = self.scan.push(piece) if piece else []
+            if last:
+                events += self.scan.finish()
+                self.ended = True
+        except Exception as error:  # a mistake of wiqa's own: nobody knows what the form holds
             self.ended = True
+            context.fault("upload_guard", error)
+            events = [("finding", "", "unreadable")]
         fresh = [(name if kind == "field" else f"{name}.filename", value)
                  for kind, name, value in events if kind in ("field", "file")]
         findings = _findings(events)

@@ -22,6 +22,34 @@ from typing import Callable
 MAX_TRACKED = 100_000
 
 
+def append(path: str, line: str) -> None:
+    """Adds a line in one step, so that processes writing at the same moment do not write over each other."""
+    if os.name == "nt":
+        file = _open_to_append(path)  # Python's own append mode on Windows finds the end first, then writes
+    else:
+        file = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+    try:
+        os.write(file, line.encode("utf-8"))
+    finally:
+        os.close(file)
+
+
+def _open_to_append(path: str) -> int:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    append_data, share_all, open_always = 0x4, 0x7, 4
+    handle = create(os.path.abspath(path), append_data, share_all, None, open_always, 0x80, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+
+
 class BansFile:
     """One line per ban, "<until, in epoch seconds> <address>". Lines are only added, so processes can share it."""
 
@@ -70,8 +98,7 @@ class BansFile:
 
     def add(self, ip: str, seconds: float) -> None:
         try:
-            with open(self.path, "ab") as handle:
-                handle.write(f"{time.time() + seconds:.0f} {ip}\n".encode("ascii"))
+            append(self.path, f"{time.time() + seconds:.0f} {ip}\n")
         except OSError as error:
             self._warn(error)
 

@@ -49,6 +49,7 @@ def tokenize(sql: str, dialect: str = "") -> list[Token]:
     return [Token(m.lastgroup or "op", m.start(), m.end()) for m in pattern.finditer(sql)]
 
 
+@context.harmless(list)
 def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Finding]:
     """Judged by the Rust engine (the same one wiqa-node uses): user text that changes the statement,
     or text read back from the database earlier in this request that does (second-order injection).
@@ -64,6 +65,7 @@ def _as_finding(result: _engine.Result) -> Finding | None:
     return Finding(*result) if result else None
 
 
+@context.harmless()
 def check_write(sql: Any, params: Any, inputs: context.RequestInputs | None) -> None:
     """Mass assignment: a privileged column written with the value the request sent for it."""
     mass.raise_(inputs, mass.check_sql(inputs, sql, params))

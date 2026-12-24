@@ -10,6 +10,9 @@ from __future__ import annotations
 import base64
 import binascii
 import contextvars
+import functools
+import inspect
+import logging
 import json
 import re
 from dataclasses import dataclass, field
@@ -121,6 +124,48 @@ _current: contextvars.ContextVar[RequestInputs | None] = contextvars.ContextVar(
 
 def current() -> RequestInputs | None:
     return _current.get()
+
+
+_told: set[str] = set()
+
+
+def fault(place: str, error: BaseException) -> None:
+    """A mistake of wiqa's own, said once per place."""
+    if place not in _told:
+        _told.add(place)
+        logging.getLogger("wiqa").error(
+            "wiqa: an internal error in %s, please report it. In monitor mode the app goes on, unchecked at this place.",
+            place, exc_info=error)
+
+
+def harmless(empty: Callable[[], Any] = lambda: None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """For a check: in monitor mode an error of wiqa's own ends in the log and the answer is empty(), never an error
+    in the app. In block mode it is raised, because an attack that breaks a check must not get through."""
+    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def survive(error: Exception, args: tuple) -> Any:
+            mode = getattr(current(), "mode", None) or getattr(args[0] if args else None, "mode", None)
+            if mode != "monitor" or isinstance(error, WiqaBlocked):
+                raise error
+            fault(f"{fn.__module__}.{fn.__qualname__}", error)
+            return empty()
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def checked_async(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return await fn(*args, **kwargs)
+                except Exception as error:
+                    return survive(error, args)
+            return checked_async
+
+        @functools.wraps(fn)
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return fn(*args, **kwargs)
+            except Exception as error:
+                return survive(error, args)
+        return checked
+    return wrap
 
 
 def activate(inputs: RequestInputs) -> contextvars.Token:
