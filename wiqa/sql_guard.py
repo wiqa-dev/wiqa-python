@@ -72,12 +72,15 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     """Judged by the Rust engine (the same one wiqa-node uses): user text that changes the statement,
     or text read back from the database earlier in this request that does (second-order injection).
     The whole statement is judged, however long: a cap would let a padded value slip through."""
+    key = f"{dialect} {sql}"
     finding, clean = inputs.first_of(
         lambda: _as_finding(_engine.check_sql(sql, inputs.strings, dialect)),
+        # what the app may have made of the user's text; of a statement that is known, nothing is
+        lambda: None if key in _known else _as_finding(
+            _engine.check_sql(_engine.lower(sql), inputs.forms("sql", len(sql)), dialect)),
         lambda: stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect))))
     # a user who types ' or "select" shares those with most statements. The same text already passed in a request
     # without them, so they did not write it.
-    key = f"{dialect} {sql}"
     if clean:
         _remember(key, inputs)
     return [] if finding is None or key in _known else [finding]

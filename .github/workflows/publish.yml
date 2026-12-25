@@ -58,11 +58,10 @@ jobs:
             deployment: "11.0"
             tag: macosx_11_0_arm64
           - name: macos-x86_64
-            runner: macos-latest
+            runner: macos-15-intel
             rust_target: x86_64-apple-darwin
             deployment: "10.12"
             tag: macosx_10_12_x86_64
-            cross: true
           - name: windows-x86_64
             runner: windows-latest
             tag: win_amd64
@@ -95,7 +94,6 @@ jobs:
           python -m wheel tags --platform-tag ${{ matrix.tag }} --remove dist/*.whl
           ls dist
       - name: Install the wheel in a clean environment and run a check
-        if: matrix.cross != true
         shell: bash
         run: |
           cd "$RUNNER_TEMP"

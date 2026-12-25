@@ -51,7 +51,7 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 1. **Request check:** every query-string, form and JSON value is scanned for XSS, ReDoS and MongoDB operators.
 2. **Query check:** Wiqa hooks pymongo/Motor, SQLAlchemy, Django's database connections and the SQL drivers themselves, plus `subprocess`/`os.system`, file opens and outbound name resolution. When a query runs, it asks: *did a value the user sent end up in a dangerous place?* An operator object that came from the request, user text inside `$where`, a user-typed pattern in `$regex`, or user text that breaks out of a SQL string literal.
 
-3. **Everything the user can send counts:** query, form, JSON and text bodies, cookies, custom `X-` headers and uploaded file names, plus the same values trimmed, lower-cased, base64-decoded or parsed as JSON. No length or count limit exists for an attacker to pad past: the whole request is read up to `max_body` (8 MB), and a request bigger or deeper than Wiqa can read is reported as `oversized-input` instead of being passed on unread.
+3. **Everything the user can send counts:** query, form, JSON and text bodies, cookies, custom `X-` headers and uploaded file names, plus the same values trimmed, lower-cased, base64-decoded or parsed as JSON. For SQL and shell commands a value is also looked for as an app may have changed it first: in capitals, one item or one word of it, decoded once more, without tags or with other spaces. No length or count limit exists for an attacker to pad past: the whole request is read up to `max_body` (8 MB), and a request bigger or deeper than Wiqa can read is reported as `oversized-input` instead of being passed on unread.
 
 A finding at step 2 is confirmed: the attack reached your database, a shell command, a file path or an outbound connection. Parameterized SQL and app-written operators never trigger it, whatever the user typed.
 
@@ -226,7 +226,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 777 tests
+.venv/bin/python -m pytest -q            # 808 tests
 ```
 
 ## What it does not do (yet)
@@ -234,6 +234,7 @@ python -m venv .venv
 - SQL is covered through SQLAlchemy, the Django ORM (including `raw()` and `connection.cursor()`), psycopg 3, psycopg2, asyncpg, PyMySQL, mysqlclient, mysql-connector-python, aiomysql, sqlite3 and aiosqlite. Other drivers are not.
 - A `sqlite3` or `psycopg2` connection opened before `import wiqa` is not checked. The log says so, except in an app that also uses SQLAlchemy or Django. Keep `import wiqa` above the line that connects.
 - With WSGI (Flask, Django), an answer sent as a generator is guarded while it is made. A refusal after its first piece was sent stops the query, but the status is already on its way, so the visitor gets a cut answer instead of a 403.
+- A value the app changes in a way of its own before it goes into raw SQL or a command (letters replaced, reversed, cut in the middle) is no longer the text the user sent, so it is not recognised. Bind the parameters there; bound values need none of this.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
 - IDOR in SQL needs `sql=True`. Joined tables, `WITH` and subqueries whose rows are returned are checked; a record that only decides which other rows are returned (`WHERE order_id IN (SELECT id FROM orders WHERE id = %s)`) is not, nor is one an aggregate reaches after its first `$match`. A condition on another joined table that rows have to meet (`JOIN members m ON m.order_id = o.id AND m.user_id = ?`) counts as the app's own check when its column has the owner's name. A record is named by `=`, `IN`, `= ANY` or `BETWEEN` (its two ends), also in an arm of an `OR` and with a `CAST` around the id. `LIKE`, `<`, `>` and anything worked out from the id (`id + 0`) are not read, so filter by the owner there.
