@@ -20,6 +20,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import sys
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
 
@@ -29,7 +30,7 @@ from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, 
 from .detect import Finding
 from .middleware import QueryPairs
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
-from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_account
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_accounts
 
 __all__ = ["WiqaWSGIMiddleware"]
 
@@ -104,8 +105,8 @@ class WiqaWSGIMiddleware:
 
         body, form_pairs, form, too_large = _buffer_body(environ, engine.max_body, engine.max_upload, ref)
         login_attempt = engine.logins.enabled and is_login_attempt(body, form_pairs)
-        account = login_account(body, form_pairs) if login_attempt else ""
-        locked = engine.login_locked_seconds(ip, path, login_attempt, account)
+        accounts = login_accounts(body, form_pairs) if login_attempt else []
+        locked = engine.login_locked_seconds(ip, path, login_attempt, accounts)
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
@@ -186,8 +187,12 @@ class WiqaWSGIMiddleware:
                 context.deactivate(token)
             if ref.attacked:
                 engine.record_attack(ip, path, ref)
-            if login_attempt and status:
-                engine.record_login(ip, path, status, ref, account)
+            if login_attempt:
+                crashed = isinstance(sys.exc_info()[1], Exception)  # the server answers 500
+                if status or crashed or held.headers is not None:
+                    engine.record_login(ip, path, status or (500 if crashed else 0), ref, accounts)
+                else:  # an app written as a generator says it when the server asks for the first piece
+                    held.on_status = lambda late: engine.record_login(ip, path, late, ref, accounts)
 
 
 def _is_whole(result: Any, environ: Environ) -> bool:
@@ -275,8 +280,15 @@ class _Replayed:
         _close(self._result)
 
 
+def _status_code(status: Any) -> int:
+    try:
+        return int(str(status).split(" ", 1)[0])
+    except ValueError:
+        return 0
+
+
 class _HeldResponse:
-    __slots__ = ("_start_response", "_args", "_passthrough", "sent", "_server_write")
+    __slots__ = ("_start_response", "_args", "_passthrough", "sent", "_server_write", "on_status")
 
     """Delays the app's start_response until we know the request was not blocked."""
 
@@ -286,19 +298,20 @@ class _HeldResponse:
         self._passthrough = False  # the app starts its response lazily, during iteration
         self.sent = False
         self._server_write: Callable[[bytes], Any] | None = None
+        self.on_status: Callable[[int], Any] | None = None  # told once, when the app first says its status
 
     @property
     def status(self) -> int:
-        try:
-            return int(str(self._args[0]).split(" ", 1)[0]) if self._args else 0
-        except ValueError:
-            return 0
+        return _status_code(self._args[0]) if self._args else 0
 
     @property
     def headers(self) -> list[tuple[str, str]] | None:
         return self._args[1] if self._args else None
 
     def start_response(self, status: str, headers: list, exc_info: Any = None) -> Callable[[bytes], Any]:
+        told, self.on_status = self.on_status, None
+        if told is not None:
+            told(_status_code(status))
         if self._passthrough:
             self.sent = True
             return self._start_response(status, headers, exc_info) if exc_info else self._start_response(status, headers)

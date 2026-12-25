@@ -64,7 +64,8 @@ def judge(location: str | None, inputs: context.RequestInputs | None,
         netloc_host = url.netloc.rsplit("@", 1)[-1].lower()
     except ValueError:
         return None
-    typed = [as_browser(s).lower() for s in inputs.strings]
+    # nobody can choose the headers of a visitor: back to the page they came from is no trap
+    typed = [as_browser(s).lower() for s in inputs.strings if s not in inputs.header_values]
     scheme = url.scheme.lower()
     if scheme in _SCRIPT_SCHEMES:
         if any(f"{scheme}:" in s for s in typed):

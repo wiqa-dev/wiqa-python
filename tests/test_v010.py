@@ -27,9 +27,9 @@ from sqlalchemy.pool import StaticPool
 from werkzeug.test import Client
 
 from wiqa import Finding, WiqaBlocked, WiqaMiddleware, WiqaWSGIMiddleware, explain, set_user, ssrf_guard
-from wiqa.context import RequestInputs, activate, deactivate
+from wiqa.context import RequestInputs, activate, collect, deactivate
 from wiqa.redirect import as_browser
-from wiqa.response_guard import is_login_attempt, leak_detail, login_account
+from wiqa.response_guard import is_login_attempt, leak_detail, login_accounts
 from wiqa.upload_guard import Upload, check_upload
 
 PEER = ("203.0.113.7", 5000)
@@ -342,7 +342,7 @@ def test_nested_and_graphql_login_forms_count_as_login_attempts():
     assert is_login_attempt({"user": {"email": "a@b.co", "password": "x"}}, [])
     assert is_login_attempt({"query": "mutation", "variables": {"input": {"email": "a@b.co", "password": "x"}}}, [])
     assert is_login_attempt({"passphrase": "x"}, [])
-    assert login_account({"user": {"email": "A@b.co", "password": "x"}}, []) == "a@b.co"
+    assert login_accounts({"user": {"email": "A@b.co", "password": "x"}}, []) == ["a@b.co"]
     assert not is_login_attempt({"title": "hello"}, [])
 
 
@@ -417,6 +417,34 @@ async def test_open_redirect_spellings_are_stopped(target):
         special = re.match(r"(?i)^https?:/*([^/?#]*)", read)
         host = special.group(1) if special else urlsplit(urljoin("http://shop.test/", read)).hostname
         assert host.lower() != "evil.example", read
+
+
+@pytest.mark.asyncio
+async def test_back_to_the_page_the_visitor_came_from_passes_and_hides_nothing():
+    app = FastAPI()
+
+    @app.get("/back")
+    async def back(request: Request):
+        return RedirectResponse(request.headers["referer"], status_code=302)
+
+    @app.get("/login")
+    async def login(next: str):
+        return RedirectResponse(next, status_code=302)
+
+    headers = {"referer": "https://accounts.example/OAuth?for=Shop"}
+    async with _client(WiqaMiddleware(app, mode="block")) as client:
+        assert (await client.get("/back", headers=headers)).status_code == 302
+        assert (await client.get("/login", params={"next": headers["referer"]}, headers=headers)).status_code == 403
+
+
+def test_a_value_the_address_names_is_the_users_though_a_header_repeats_it():
+    url = "http://billing.internal/x"
+    headers = [(b"referer", url.encode()), (b"x-tenant", b"Acme")]
+    assert collect([("url", url)], None, [], "/", headers).header_values == {"Acme", "acme"}
+    late = collect([], None, [], "/", headers)
+    assert url in late.header_values
+    late.add_form([("url", url)])
+    assert url not in late.header_values
 
 
 @pytest.mark.asyncio

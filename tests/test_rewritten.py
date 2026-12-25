@@ -41,6 +41,21 @@ def test_a_rewritten_attack_is_not_learned_as_a_statement_of_the_app() -> None:
     assert _found("x' or '2'='2", statement)
 
 
+def test_a_statement_learned_while_the_app_turned_the_text_around_excuses_no_attack() -> None:
+    statement = "SELECT id FROM turned WHERE name = 'x' or '3'='3'"
+    assert _found("eCcgb3IgJzMnPSczJw==", statement) == []  # in an encoding nobody asked about
+    assert _found("x' or '3'='3", statement)
+    assert _found("a,X' OR '3'='3", statement)
+
+
+def test_a_long_statement_is_judged_like_a_short_one() -> None:
+    article = "<p>it's 50% off; see <a href=\"/p\">more</a>, please</p>\n" * 2000
+    statement = "INSERT INTO long (body, name) VALUES ('" + article.replace("'", "''") + "', '{}')"
+    for sent, tail, found in (("a,ali", "ali", 0), ("a,x' || (select 1) || '", "x' || (select 1) || '", 1)):
+        inputs = RequestInputs(strings=[article, sent])
+        assert len(sql_guard.check(statement.format(tail), inputs, "sqlite")) == found
+
+
 @pytest.mark.parametrize("sent,statement", [
     ("red, or blue", "SELECT * FROM a WHERE x = 1 OR y = 2 AND name = 'red, or blue'"),
     ("the 'active' ones", "SELECT * FROM a1 WHERE state = 'active' AND q = $1"),

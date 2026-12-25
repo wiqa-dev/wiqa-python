@@ -176,7 +176,7 @@ New rule on a live app? Start it with `owned_by("orders", "owner_id", monitor=Tr
 app.add_middleware(WiqaMiddleware, mode="block", login_limit=5, login_minutes=15)
 ```
 
-- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) on one account from one address, that login endpoint answers `429` for that address for `login_minutes`. A success on that same account clears its count (typos are forgiven); logging into your own account does not clear guesses at someone else's, and 4× `login_limit` failures across any accounts lock the address too. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default. A sign-in from the server itself (`127.0.0.1`) is never locked, so try it from another address.
+- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) on one account from one address, signing in to it from there answers `429` for `login_minutes`, on every path. The path is not looked at, so a form with a password that is refused elsewhere (a sign-up answered 400) counts too: give form mistakes `422`. A success on that same account clears its count (typos are forgiven); logging into your own account does not clear guesses at someone else's, and 4× `login_limit` failures across any accounts lock every sign-in from the address. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default. A sign-in from the server itself (`127.0.0.1`) is never locked, so try it from another address.
 - `hide_errors` (on by default): in `block`, a 5xx page that shows a traceback, a debug page or a database error name is replaced with a short message and a `reference`; the original is logged. Clean error responses pass untouched. In `monitor` it is only logged.
 - Settings, warned once per process in the log: a session cookie without `HttpOnly` (or without `Secure` over HTTPS), CORS that sends credentials to `*` or `null`, and `DEBUG` left on.
 
@@ -226,7 +226,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 808 tests
+.venv/bin/python -m pytest -q            # 815 tests
 ```
 
 ## What it does not do (yet)
@@ -235,6 +235,8 @@ python -m venv .venv
 - A `sqlite3` or `psycopg2` connection opened before `import wiqa` is not checked. The log says so, except in an app that also uses SQLAlchemy or Django. Keep `import wiqa` above the line that connects.
 - With WSGI (Flask, Django), an answer sent as a generator is guarded while it is made. A refusal after its first piece was sent stops the query, but the status is already on its way, so the visitor gets a cut answer instead of a 403.
 - A value the app changes in a way of its own before it goes into raw SQL or a command (letters replaced, reversed, cut in the middle) is no longer the text the user sent, so it is not recognised. Bind the parameters there; bound values need none of this.
+- A text that repeats, sign for sign, a part of the statement that could be an attack by itself (`price < 5 or stock = 0` in a search whose own SQL holds those words): it is refused, bound or not, because Wiqa cannot tell who wrote it.
+- Sorting by a plain column the visitor names (`sort=name,price`): that is what the page is for, so list the columns you allow.
 - Command injection: a value placed safely in a list (`shell=False`) is never flagged, except when it is an option such as `--output=...` (put `--` before user values). A program name chosen by the user is not checked.
 - Path traversal: only paths built from user input are checked; the app's own paths never fire.
 - IDOR in SQL needs `sql=True`. Joined tables, `WITH` and subqueries whose rows are returned are checked; a record that only decides which other rows are returned (`WHERE order_id IN (SELECT id FROM orders WHERE id = %s)`) is not, nor is one an aggregate reaches after its first `$match`. A condition on another joined table that rows have to meet (`JOIN members m ON m.order_id = o.id AND m.user_id = ?`) counts as the app's own check when its column has the owner's name. A record is named by `=`, `IN`, `= ANY` or `BETWEEN` (its two ends), also in an arm of an `OR` and with a `CAST` around the id. `LIKE`, `<`, `>` and anything worked out from the id (`id + 0`) are not read, so filter by the owner there.

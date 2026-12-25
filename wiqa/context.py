@@ -137,6 +137,7 @@ class RequestInputs(_Extensions):
         if not isinstance(self.strings, _Strings):
             self.strings = _Strings(self.strings)
         known = self.strings.known()
+        self.header_values.difference_update(late.strings)
         for value in late.strings:
             if value not in known:
                 self.strings.append(value)
@@ -376,14 +377,19 @@ def _collect_all(
         add(segment)
         if segment and not text_only:
             ids.update(id_spellings(unquote(segment)))
+
+    def add_header(text: str) -> None:
+        # a value that the address or the body names too is one the user chose, wherever else it stands
+        inputs.header_values.update(form for form in (text, text.strip(), text.lower()) if form not in collector.strings)
+        add(text)
+
     for name, value in headers:
         name = name.lower()
         if isinstance(name, str):
             name = name.encode("latin-1")
         text = value if isinstance(value, str) else value.decode("latin-1")
         if name in TRACKED_HEADERS:
-            add(text)
-            inputs.header_values.add(text)
+            add_header(text)
         elif name == b"host" and not text_only:
             inputs.own_host = text.rsplit(":", 1)[0].strip("[]").lower()
             _own_host(inputs, text)
@@ -392,12 +398,10 @@ def _collect_all(
         elif name == b"cookie":
             for cookie in _cookie_values(text):
                 inputs.cookies.append(cookie)
-                add(cookie)
-                inputs.header_values.add(cookie)
+                add_header(cookie)
         elif name.startswith(b"x-") and not _PROXY_HEADER.match(name.decode("latin-1")):
             # X-Tenant, X-Api-Version...: apps read them and sometimes build queries from them
-            add(text)
-            inputs.header_values.add(text)
+            add_header(text)
 
     inputs.strings = list(collector.strings)
     inputs.mass_body = body

@@ -6,7 +6,7 @@
 set -euo pipefail
 
 # the wiqa-engine commit this release of wiqa uses (https://github.com/wiqa-dev/wiqa-engine)
-ENGINE_REF="${ENGINE_REF:-8427c49a488f9eba9444ddc4731c5bbdce89f52c}"
+ENGINE_REF="${ENGINE_REF:-77580e73ac0e82488e6eb421b9650989fa6b747d}"
 TARGET="${1:-}"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

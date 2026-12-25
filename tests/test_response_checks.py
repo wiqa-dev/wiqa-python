@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import traceback
 
+import asyncio
+
 import pytest
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -88,7 +90,7 @@ async def test_repeated_failures_lock_that_login_for_that_address():
 
 
 @pytest.mark.asyncio
-async def test_lock_is_per_login_path_and_other_pages_keep_working():
+async def test_a_lock_leaves_other_pages_working():
     app = _app(mode="block", login_limit=2)
     async with _client(app) as client:
         for _ in range(2):
@@ -106,6 +108,16 @@ async def test_a_typo_then_success_resets_the_count():
             assert (await client.post("/login", json=GOOD)).status_code == 200  # 2 typos, then in
         final = await client.post("/login", json=GOOD)
     assert final.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_guesses_at_once_or_to_other_spellings_or_next_to_made_up_accounts_do_not_slip_by():
+    async with _client(_app(mode="block", login_limit=3)) as client:
+        sent = await asyncio.gather(*(client.post("/login", json=BAD) for _ in range(12)))
+        assert sorted(r.status_code for r in sent) == [401] * 3 + [429] * 9
+        for path in ("/login?x=1", "/%6Cogin", "/login/", "/LOGIN"):
+            assert (await client.post(path, json=BAD)).status_code == 429, path
+        assert (await client.post("/login", json={**BAD, "username": "someone-new"})).status_code == 429
 
 
 @pytest.mark.asyncio
@@ -218,3 +230,20 @@ def test_flask_login_lock_and_error_leak():
     assert client.post("/login", data={"user": "a", "password": "right"}, environ_base=peer).status_code == 429
     leaky = client.get("/crash", environ_base=peer)
     assert leaky.status_code == 500 and b"Traceback" not in leaky.data
+
+
+@pytest.mark.parametrize("guard_queries", [True, False])
+def test_an_app_that_says_its_status_late_locks_only_wrong_passwords(guard_queries):
+    def app(environ, start_response):  # a generator: nothing of it runs before the first piece is asked for
+        right = b"right" in environ["wsgi.input"].read()
+        start_response("200 OK" if right else "401 Unauthorized", [("Content-Type", "text/plain")])
+        yield b"done"
+
+    client = Client(WiqaWSGIMiddleware(app, mode="block", login_limit=3, guard_queries=guard_queries))
+
+    def sign_in(password):
+        return client.post("/login", data={"email": "a@b.example", "password": password},
+                           environ_base={"REMOTE_ADDR": "203.0.113.9"}).status_code
+
+    assert [sign_in("right") for _ in range(6)] == [200] * 6
+    assert [sign_in("wrong") for _ in range(4)] == [401, 401, 401, 429]
