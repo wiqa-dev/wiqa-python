@@ -15,10 +15,12 @@ LONG = 200_000
 LIMIT_SECONDS = 2.5
 
 
-def _quick(work):
+def _quick(work, inputs=None):
     """Fast on one of two tries: a shared machine can be busy with something else for a moment."""
     took = []
     while not took or (took[-1] >= LIMIT_SECONDS and len(took) < 2):
+        if inputs is not None:
+            inputs.cache.clear()  # the second try gets nothing ready from the first
         start = time.perf_counter()
         work()
         took.append(time.perf_counter() - start)
@@ -110,12 +112,12 @@ def test_a_parameter_named_like_a_keyword_does_not_end_the_statement(sql):
 def test_many_rows_and_many_values_take_no_time():
     inputs = context.RequestInputs(mass_fields=[("role", f"r{n}") for n in range(5000)], mass_assignment="log")
     insert = "INSERT INTO t (n, role) VALUES (?, ?)"
-    _quick(lambda: mass.check_sql(inputs, insert, [("u", "member")] * 2000))
+    _quick(lambda: mass.check_sql(inputs, insert, [("u", "member")] * 2000), inputs)
     assert mass.check_sql(inputs, insert, [("u", "member"), ("u", "r9")]).detail == "role"
     inputs = context.RequestInputs(strings=[f"s{n}" for n in range(100_000)])
-    _quick(lambda: mongo_guard.check({"$or": [{"a": {"$gt": n}} for n in range(5000)]}, inputs, "mongo"))
+    _quick(lambda: mongo_guard.check({"$or": [{"a": {"$gt": n}} for n in range(5000)]}, inputs, "mongo"), inputs)
     inputs = context.RequestInputs(strings=[f"a{n}&" for n in range(8000)], mode="monitor")
-    _quick(lambda: command_guard.check_cmd_list(["echo", *(f'"{value}"' for value in inputs.strings)], inputs))
+    _quick(lambda: command_guard.check_cmd_list(["echo", *(f'"{value}"' for value in inputs.strings)], inputs), inputs)
     inputs = context.RequestInputs(strings=['a"&calc'], mode="monitor")
     assert command_guard.check_cmd_list(["echo", 'x a"&calc'], inputs)[0].detail == "quote-breakout"
 
