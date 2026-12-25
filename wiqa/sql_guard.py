@@ -54,7 +54,9 @@ def tokenize(sql: str, dialect: str = "") -> list[Token]:
 
 _MAX_KNOWN = 2000
 _MAX_KNOWN_LENGTH = 10_000
-_known: dict[str, None] = {}  # statements that passed: the app writes this very text without the user's help
+# Statements that passed: the app wrote this very text in a request that did not hold it. That is no proof that the user
+# had no part in it (the app may have turned a text around), so it only excuses what is no attack by itself.
+_known: dict[str, None] = {}
 _known_lock = threading.Lock()
 
 
@@ -73,17 +75,17 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     or text read back from the database earlier in this request that does (second-order injection).
     The whole statement is judged, however long: a cap would let a padded value slip through."""
     key = f"{dialect} {sql}"
+    passed = key in _known
+    judge = _engine.check_rewritten if passed else _engine.check_sql
+    # A user who types ' or "select" shares those with most statements. The same text already passed in a request without
+    # them, so only a text that could be an attack by itself is looked for in it.
     finding, clean = inputs.first_of(
-        lambda: _as_finding(_engine.check_sql(sql, inputs.strings, dialect)),
-        # what the app may have made of the user's text; of a statement that is known, nothing is
-        lambda: None if key in _known else _as_finding(
-            _engine.check_sql(_engine.lower(sql), inputs.forms("sql", len(sql)), dialect)),
-        lambda: stored.second_order(inputs, lambda values: _as_finding(_engine.check_sql(sql, values, dialect))))
-    # a user who types ' or "select" shares those with most statements. The same text already passed in a request
-    # without them, so they did not write it.
+        lambda: None if passed else _as_finding(_engine.check_sql(sql, inputs.strings, dialect)),
+        lambda: _as_finding(_engine.check_rewritten(sql, inputs.strings, dialect, lambda: inputs.forms("sql", len(sql)))),
+        lambda: stored.second_order(inputs, lambda values: _as_finding(judge(sql, values, dialect))))
     if clean:
         _remember(key, inputs)
-    return [] if finding is None or key in _known else [finding]
+    return [] if finding is None else [finding]
 
 
 def _as_finding(result: _engine.Result) -> Finding | None:

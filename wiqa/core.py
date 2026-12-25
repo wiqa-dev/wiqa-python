@@ -53,7 +53,7 @@ def install_guards() -> list[str]:
     return done
 
 
-LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before that login path locks
+LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before its sign-ins lock
 
 
 class RequestState:
@@ -333,33 +333,54 @@ class Engine:
 
     # ---- login brute force ----
 
-    @staticmethod
-    def login_key(ip: str | None, path: str, account: str = "") -> str:
-        return f"{ip} {path} {account}" if account else f"{ip} {path}"
+    def _login_locks(self, path: str) -> bool:
+        return self.mode == "block" and "brute-force" not in self.eased_on(path)
 
-    def login_locked_seconds(self, ip: str | None, path: str, login_attempt: bool, account: str = "") -> float:
-        if not login_attempt or self.mode != "block" or "brute-force" in self.eased_on(path):
+    def _login_counts(self, ip: str | None, path: str, accounts: list[str]) -> list[tuple[ban.BanList, str]]:
+        """What a login counts for: all of its address, and each account it names.
+
+        Not the path: "/login", "/LOGIN" and "/login/" may all lead to the same page.
+        """
+        # what is only watched, on one path or in monitor mode, locks nobody out elsewhere
+        source = f"{ip}" if self._login_locks(path) else f"watched {ip}"
+        return [(self.login_sprays, source), *((self.logins, f"{source} {account}") for account in accounts or [""])]
+
+    def login_locked_seconds(self, ip: str | None, path: str, login_attempt: bool, accounts: list[str]) -> float:
+        """Counts this login before it is tried, so that many at once cannot all slip by."""
+        if not login_attempt or not self._login_locks(path):
             return 0.0
-        return max(self.logins.remaining(ip, self.login_key(ip, path, account)),
-                   self.login_sprays.remaining(ip, self.login_key(ip, path)))
+        counts = self._login_counts(ip, path, accounts)
+        for i, (bans, key) in enumerate(counts):
+            seconds = bans.attempt(ip, key)
+            if seconds:
+                for before, its in counts[:i]:
+                    before.take_back(its)
+                return seconds
+        return 0.0
 
     @context.harmless()
-    def record_login(self, ip: str | None, path: str, status: int, ref: str, account: str = "") -> None:
-        """A login attempt finished with this status.
+    def record_login(self, ip: str | None, path: str, status: int, ref: str, accounts: list[str]) -> None:
+        """A login attempt finished with this status (0: nobody knows, the count stays).
 
-        Two counts per address and login path: failures for one account (a success on that same account
-        clears them, so a user's typos are forgiven), and all failures whatever the account, never cleared
-        by a success, with a higher limit. An attacker who logs into their own account between guesses at
-        someone else's, or who tries many accounts, is still locked.
+        Two counts per address: failures for one account (a success on that same account clears them, so a
+        user's typos are forgiven), and all failures whatever the account, never cleared by a success, with
+        a higher limit. An attacker who logs into their own account between guesses at someone else's, or who
+        tries many accounts, is still locked.
         """
-        if 200 <= status < 300:
-            if account:
-                self.logins.forgive(self.login_key(ip, path, account))
-            return
-        if status not in response_guard.LOGIN_FAILURE_STATUS:
-            return
-        locked = self.logins.strike(ip, self.login_key(ip, path, account))
-        locked = self.login_sprays.strike(ip, self.login_key(ip, path)) or locked
+        worked, failed = 200 <= status < 300, not status or status in response_guard.LOGIN_FAILURE_STATUS
+        counts = self._login_counts(ip, path, accounts)
+        forgiven = worked and len(accounts) == 1  # with several, nobody knows whose login worked
+        locked = False
+        if self._login_locks(path):
+            if failed:
+                locked = any(bans.remaining(ip, key) > 0 for bans, key in counts)
+            else:
+                for bans, key in counts:
+                    bans.take_back(key, forgiven and bans is self.logins)
+        elif failed and status:
+            locked = any([bans.strike(ip, key) for bans, key in counts])
+        elif forgiven:
+            self.logins.forgive(counts[1][1])
         if locked:
             action = "login-locked" if self.mode == "block" else "would-lock-login"
             self._log_event(Finding("brute-force", path, action), path, ip, ref)

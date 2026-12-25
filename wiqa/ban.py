@@ -183,6 +183,28 @@ class BanList:
                 return True
             return False
 
+    def attempt(self, ip: str | None, key: str) -> float:
+        """Count one that is only about to happen. The seconds key is stopped for when it may not, or 0."""
+        if not self.enabled or not bannable(ip):
+            return 0.0
+        self.strike(ip, key)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.strikes <= self.ban_after:
+                return 0.0
+            return max(1.0, entry.banned_until - self._clock())
+
+    def take_back(self, key: str, forgive: bool = False) -> None:
+        """An attempt that turned out harmless does not count, nor do those before it when they are forgiven."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            if forgive or entry.strikes <= 1:
+                del self._entries[key]
+            else:
+                entry.strikes, entry.banned_until = min(entry.strikes, self.ban_after) - 1, 0.0
+
     def forgive(self, key: str | None) -> None:
         """Forget the count for key unless it is banned (a successful login after a typo)."""
         if not key:

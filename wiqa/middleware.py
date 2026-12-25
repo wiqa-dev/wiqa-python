@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import logging
+import sys
 from collections import deque
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qsl
@@ -29,7 +30,7 @@ from .allow import UNREAD
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, RequestState, Engine, install_guards
 from .detect import Finding, REQUEST_MARKERS
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
-from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_account
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_accounts
 
 Scope = dict[str, Any]
 Message = dict[str, Any]
@@ -111,8 +112,8 @@ class WiqaMiddleware:
         receive, body, form_pairs, form, too_large = await _buffer_body(scope, receive, engine.max_body,
                                                                         engine.max_upload, ref)
         login_attempt = engine.logins.enabled and is_login_attempt(body, form_pairs)
-        account = login_account(body, form_pairs) if login_attempt else ""
-        locked = engine.login_locked_seconds(ip, path, login_attempt, account)
+        accounts = login_accounts(body, form_pairs) if login_attempt else []
+        locked = engine.login_locked_seconds(ip, path, login_attempt, accounts)
         if locked:
             await _send(send, *engine.login_locked_response(locked, ref))
             return
@@ -174,8 +175,9 @@ class WiqaMiddleware:
                 context.deactivate(token)
             if ref.attacked:
                 engine.record_attack(ip, path, ref)
-            if login_attempt and response.status:
-                engine.record_login(ip, path, response.status, ref, account)
+            if login_attempt:
+                crashed = isinstance(sys.exc_info()[1], Exception)  # the server answers 500
+                engine.record_login(ip, path, response.status or (500 if crashed else 0), ref, accounts)
 
 
 class _Response:

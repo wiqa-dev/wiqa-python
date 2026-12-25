@@ -20,9 +20,9 @@ import re
 import struct
 import sys
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import Callable, Iterable, Optional, Tuple
 
-OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE, OP_FORMS = range(1, 13)
+OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE, OP_FORMS, OP_REWRITTEN = range(1, 14)
 _NAMES = {"win32": "wiqa_engine.dll", "darwin": "libwiqa_engine.dylib"}
 
 Result = Optional[Tuple[str, str, str]]
@@ -152,7 +152,7 @@ def _result(line: str) -> Result:
 
 
 # With thousands of values the engine, which looks for all of them at once, is quicker than one search for each.
-_ONE_BY_ONE = 4_000_000  # values times characters of text
+_ONE_BY_ONE = 100_000_000  # values times characters of text
 
 
 def _present(text: str, users: Iterable[str]) -> list[str]:
@@ -183,6 +183,17 @@ def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
     # only text that appears in the statement can change it
     hits = [u for u in _present(sql, users) if _SQL_MAY_MATTER.search(u)]
     return _result(call(OP_SQL, [sql, dialect, *hits])) if hits else None
+
+
+# Statements longer than this are judged inside the engine: what an app may make of the texts is not brought here then.
+_LONG_STATEMENT = 20_000
+
+
+def check_rewritten(sql: str, users: Iterable[str], dialect: str = "", made: Callable[[], list[str]] | None = None) -> Result:
+    """The statement against what the app may have made of these texts. made(): their forms, when somebody keeps them."""
+    if len(sql) > _LONG_STATEMENT:
+        return _result(call(OP_REWRITTEN, [lower(sql), dialect, *users]))
+    return check_sql(lower(sql), made() if made else forms(users, "sql", len(sql) * 3), dialect)
 
 
 def check_template(source: str, users: Iterable[str], syntax: str) -> Result:

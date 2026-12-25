@@ -62,13 +62,16 @@ ACCOUNT_KEY = re.compile(r"^(e?-?mail|user(_?name)?|login|phone|mobile|account|i
                          re.IGNORECASE)
 
 
-def login_account(body: Any, form_pairs: Iterable[tuple[str, str]]) -> str:
-    """The account a login attempt names (email, username, phone), lower-cased; "" when there is none."""
-    pairs = list(form_pairs) + _entries(body)
-    for key, value in pairs:
-        if isinstance(key, str) and isinstance(value, (str, int)) and ACCOUNT_KEY.match(key) and str(value):
-            return str(value).strip().lower()[:200]
-    return ""
+# So many different accounts in one request hide the one the app reads: they count as one.
+MOST_ACCOUNTS = 8
+
+
+def login_accounts(body: Any, form_pairs: Iterable[tuple[str, str]]) -> list[str]:
+    """Every account a login attempt names (email, username, phone), lower-cased: nobody knows which one the app reads."""
+    names = [str(value).strip().lower()[:200] for key, value in list(form_pairs) + _entries(body)
+             if isinstance(key, str) and isinstance(value, (str, int)) and ACCOUNT_KEY.match(key)]
+    accounts = list(dict.fromkeys(filter(None, names)))
+    return ["*"] if len(accounts) > MOST_ACCOUNTS else accounts
 
 
 def leak_detail(body: bytes) -> str | None:
