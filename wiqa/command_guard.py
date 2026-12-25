@@ -136,7 +136,8 @@ def check_shell(command: str, inputs: context.RequestInputs, windows: bool | Non
     or text read back from the database in this request that does (second-order injection)."""
     windows = os.name == "nt" if windows is None else windows
     finding, _ = inputs.first_of(
-        lambda: _found(_engine.check_shell(command, _shell_candidates(inputs, windows), windows)),
+        lambda: _found(_engine.check_shell(command, _shell_candidates(inputs, windows), windows)
+                       or _engine.check_shell(_engine.lower(command), inputs.forms("shell", len(command)), windows)),
         lambda: stored.second_order(inputs, lambda values: _found(_engine.check_shell(command, values, windows))))
     return [finding] if finding else []
 

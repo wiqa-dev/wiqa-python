@@ -20,6 +20,7 @@ from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote
 
+from . import _engine
 from .allow import UNREAD, spares
 from .detect import Finding
 
@@ -152,6 +153,11 @@ class RequestInputs(_Extensions):
         if key not in self.cache:
             self.cache[key] = build(self.strings)
         return self.cache[key]
+
+    def forms(self, kind: str, size: int) -> list[str]:
+        """What an app may make of what the user sent, for a statement ("sql") or a command ("shell") of `size` characters."""
+        most = 1 << (max(size * 4, 4096) - 1).bit_length()  # bytes; some room, so that few statements ask anew
+        return self.derived(f"{kind} {most} {len(self.strings)}", lambda strings: _engine.forms(strings, kind, most))
 
     def first_of(self, *checks: Callable[[], Finding | None]) -> tuple[Finding | None, bool]:
         """The first finding of these checks that this path is not spared, and whether none found anything: one that

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import json
 import os
 import re
 import struct
@@ -21,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
-OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE = range(1, 12)
+OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE, OP_FORMS = range(1, 13)
 _NAMES = {"win32": "wiqa_engine.dll", "darwin": "libwiqa_engine.dylib"}
 
 Result = Optional[Tuple[str, str, str]]
@@ -161,6 +162,21 @@ def _present(text: str, users: Iterable[str]) -> list[str]:
 
 # Keep the existing guarded SQL call and fault behavior, including ordinary ASCII words.
 _SQL_MAY_MATTER = re.compile(r"""['"`;()=<>|&+\-*/#%,]|[A-Za-z]""")
+
+
+# only ASCII letters: the others may change their length with their case
+_LOWER = {upper: upper + 32 for upper in range(ord("A"), ord("Z") + 1)}
+
+
+def lower(text: str) -> str:
+    return text.lower() if text.isascii() else text.translate(_LOWER)
+
+
+def forms(users: Iterable[str], kind: str, most: int) -> list[str]:
+    """What an app may make of these texts that could be an attack by itself (wiqa-engine/src/forms.rs), up to `most`
+    bytes long: to be looked for in lower(statement). kind: sql or shell."""
+    out = call(OP_FORMS, [most, kind, *users])
+    return json.loads(out) if out else []
 
 
 def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
