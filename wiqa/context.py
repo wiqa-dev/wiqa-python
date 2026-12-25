@@ -377,10 +377,10 @@ def _collect_all(
         add(segment)
         if segment and not text_only:
             ids.update(id_spellings(unquote(segment)))
+
     def add_header(text: str) -> None:
         # a value that the address or the body names too is one the user chose, wherever else it stands
-        if text not in collector.strings:
-            inputs.header_values.add(text)
+        inputs.header_values.update(form for form in (text, text.strip(), text.lower()) if form not in collector.strings)
         add(text)
 
     for name, value in headers:

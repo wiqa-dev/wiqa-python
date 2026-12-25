@@ -176,7 +176,7 @@ New rule on a live app? Start it with `owned_by("orders", "owner_id", monitor=Tr
 app.add_middleware(WiqaMiddleware, mode="block", login_limit=5, login_minutes=15)
 ```
 
-- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) on one account from one address, signing in to it from there answers `429` for `login_minutes`, on every path. A success on that same account clears its count (typos are forgiven); logging into your own account does not clear guesses at someone else's, and 4× `login_limit` failures across any accounts lock every sign-in from the address. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default. A sign-in from the server itself (`127.0.0.1`) is never locked, so try it from another address.
+- `login_limit`: after 5 failed sign-ins (a request with a `password`/`otp`/`pin` field answered 400/401/403) on one account from one address, signing in to it from there answers `429` for `login_minutes`, on every path. The path is not looked at, so a form with a password that is refused elsewhere (a sign-up answered 400) counts too: give form mistakes `422`. A success on that same account clears its count (typos are forgiven); logging into your own account does not clear guesses at someone else's, and 4× `login_limit` failures across any accounts lock every sign-in from the address. Requests without a password field (an expired token answered 401) never count, and the rest of the app keeps working for that address. Off by default. A sign-in from the server itself (`127.0.0.1`) is never locked, so try it from another address.
 - `hide_errors` (on by default): in `block`, a 5xx page that shows a traceback, a debug page or a database error name is replaced with a short message and a `reference`; the original is logged. Clean error responses pass untouched. In `monitor` it is only logged.
 - Settings, warned once per process in the log: a session cookie without `HttpOnly` (or without `Secure` over HTTPS), CORS that sends credentials to `*` or `null`, and `DEBUG` left on.
 
@@ -226,7 +226,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 813 tests
+.venv/bin/python -m pytest -q            # 815 tests
 ```
 
 ## What it does not do (yet)

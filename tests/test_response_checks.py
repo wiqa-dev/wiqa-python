@@ -230,3 +230,20 @@ def test_flask_login_lock_and_error_leak():
     assert client.post("/login", data={"user": "a", "password": "right"}, environ_base=peer).status_code == 429
     leaky = client.get("/crash", environ_base=peer)
     assert leaky.status_code == 500 and b"Traceback" not in leaky.data
+
+
+@pytest.mark.parametrize("guard_queries", [True, False])
+def test_an_app_that_says_its_status_late_locks_only_wrong_passwords(guard_queries):
+    def app(environ, start_response):  # a generator: nothing of it runs before the first piece is asked for
+        right = b"right" in environ["wsgi.input"].read()
+        start_response("200 OK" if right else "401 Unauthorized", [("Content-Type", "text/plain")])
+        yield b"done"
+
+    client = Client(WiqaWSGIMiddleware(app, mode="block", login_limit=3, guard_queries=guard_queries))
+
+    def sign_in(password):
+        return client.post("/login", data={"email": "a@b.example", "password": password},
+                           environ_base={"REMOTE_ADDR": "203.0.113.9"}).status_code
+
+    assert [sign_in("right") for _ in range(6)] == [200] * 6
+    assert [sign_in("wrong") for _ in range(4)] == [401, 401, 401, 429]

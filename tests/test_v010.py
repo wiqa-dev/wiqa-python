@@ -431,7 +431,7 @@ async def test_back_to_the_page_the_visitor_came_from_passes_and_hides_nothing()
     async def login(next: str):
         return RedirectResponse(next, status_code=302)
 
-    headers = {"referer": "https://accounts.example/oauth"}
+    headers = {"referer": "https://accounts.example/OAuth?for=Shop"}
     async with _client(WiqaMiddleware(app, mode="block")) as client:
         assert (await client.get("/back", headers=headers)).status_code == 302
         assert (await client.get("/login", params={"next": headers["referer"]}, headers=headers)).status_code == 403
@@ -439,8 +439,8 @@ async def test_back_to_the_page_the_visitor_came_from_passes_and_hides_nothing()
 
 def test_a_value_the_address_names_is_the_users_though_a_header_repeats_it():
     url = "http://billing.internal/x"
-    headers = [(b"referer", url.encode()), (b"x-tenant", b"acme")]
-    assert collect([("url", url)], None, [], "/", headers).header_values == {"acme"}
+    headers = [(b"referer", url.encode()), (b"x-tenant", b"Acme")]
+    assert collect([("url", url)], None, [], "/", headers).header_values == {"Acme", "acme"}
     late = collect([], None, [], "/", headers)
     assert url in late.header_values
     late.add_form([("url", url)])

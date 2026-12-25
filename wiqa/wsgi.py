@@ -189,7 +189,10 @@ class WiqaWSGIMiddleware:
                 engine.record_attack(ip, path, ref)
             if login_attempt:
                 crashed = isinstance(sys.exc_info()[1], Exception)  # the server answers 500
-                engine.record_login(ip, path, status or (500 if crashed else 0), ref, accounts)
+                if status or crashed or held.headers is not None:
+                    engine.record_login(ip, path, status or (500 if crashed else 0), ref, accounts)
+                else:  # an app written as a generator says it when the server asks for the first piece
+                    held.on_status = lambda late: engine.record_login(ip, path, late, ref, accounts)
 
 
 def _is_whole(result: Any, environ: Environ) -> bool:
@@ -277,8 +280,15 @@ class _Replayed:
         _close(self._result)
 
 
+def _status_code(status: Any) -> int:
+    try:
+        return int(str(status).split(" ", 1)[0])
+    except ValueError:
+        return 0
+
+
 class _HeldResponse:
-    __slots__ = ("_start_response", "_args", "_passthrough", "sent", "_server_write")
+    __slots__ = ("_start_response", "_args", "_passthrough", "sent", "_server_write", "on_status")
 
     """Delays the app's start_response until we know the request was not blocked."""
 
@@ -288,19 +298,20 @@ class _HeldResponse:
         self._passthrough = False  # the app starts its response lazily, during iteration
         self.sent = False
         self._server_write: Callable[[bytes], Any] | None = None
+        self.on_status: Callable[[int], Any] | None = None  # told once, when the app first says its status
 
     @property
     def status(self) -> int:
-        try:
-            return int(str(self._args[0]).split(" ", 1)[0]) if self._args else 0
-        except ValueError:
-            return 0
+        return _status_code(self._args[0]) if self._args else 0
 
     @property
     def headers(self) -> list[tuple[str, str]] | None:
         return self._args[1] if self._args else None
 
     def start_response(self, status: str, headers: list, exc_info: Any = None) -> Callable[[bytes], Any]:
+        told, self.on_status = self.on_status, None
+        if told is not None:
+            told(_status_code(status))
         if self._passthrough:
             self.sent = True
             return self._start_response(status, headers, exc_info) if exc_info else self._start_response(status, headers)
