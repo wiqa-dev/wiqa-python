@@ -130,6 +130,8 @@ SIGN_UP = {"email": "mona@example.com", "password": "Long-pass 1", "phone": "1"}
     ({}, 8, lambda i: {"password": f"guess {i}"}, 3),
     ({}, 8, lambda i: {"code": f"x{i}"}, 3),  # a second step
     ({}, 8, lambda i: {"step": 1000 + i}, 3),  # a second step under another name
+    ({}, 8, lambda i: {"postalCode": f"{11000 + i}"}, 8),  # the postal code is being corrected
+    ({}, 8, lambda i: {"phone_code": 1000 + i}, 3),  # a code sent to the phone
     ({}, 20, lambda i: {"email": f"u{i}@example.com"}, 12),  # one password on many accounts
     ({"paths": {"/form": ["brute-force"]}}, 20, lambda i: {"password": f"weak {i}"}, 20),
 ))

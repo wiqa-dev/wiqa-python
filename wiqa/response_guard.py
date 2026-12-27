@@ -13,6 +13,8 @@ Pure functions; the middlewares feed them the request and the response, core.Eng
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import re
 import sys
 from typing import Any, Iterable, Mapping
@@ -72,6 +74,13 @@ MANY_ACCOUNTS = "*"
 _CODE_KEY = re.compile(r"code|token|otp|pin|answer|secret|2fa|mfa", re.IGNORECASE)
 _SHORT_NUMBER = re.compile(r"\s*\d{4,8}\s*", re.ASCII)
 
+# Numbers people correct in a form, which no app asks for as a secret.
+_PLAIN_KEY = re.compile(
+    r"(?:zip|(?:zip|post|postal|country|area|city)[ _-]?code|price|amount|quantity|qty|phone|mobile|tel|fax"
+    r"|street|building|floor|apartment|house)(?:[ _-]?(?:number|no))?$", re.IGNORECASE)
+# Without it an attacker could choose guesses that share a mark.
+_MARK_KEY = os.urandom(16)
+
 
 def login_accounts(body: Any, form_pairs: Iterable[tuple[str, str]]) -> list[str]:
     """Every account a login attempt names (email, username, phone), lower-cased: nobody knows which one the app reads."""
@@ -90,9 +99,9 @@ def login_mark(body: Any, form_pairs: Iterable[tuple[str, str]], accounts: list[
     if not accounts or accounts[0] == MANY_ACCOUNTS:
         return ""
     tried = [(key, value) for key, value in list(form_pairs) + _entries(body) if isinstance(key, str) and (
-        SECRET_KEY.search(key) or _CODE_KEY.search(key)
-        or (isinstance(value, (str, int)) and _SHORT_NUMBER.fullmatch(str(value))))]
-    return hashlib.sha256(repr(tried).encode("utf-8", "backslashreplace")).hexdigest()[:4]
+        SECRET_KEY.search(key) or (not _PLAIN_KEY.search(key) and (
+            _CODE_KEY.search(key) or (isinstance(value, (str, int)) and _SHORT_NUMBER.fullmatch(str(value))))))]
+    return hmac.new(_MARK_KEY, repr(tried).encode("utf-8", "backslashreplace"), hashlib.sha256).hexdigest()[:4]
 
 
 def leak_detail(body: bytes) -> str | None:
