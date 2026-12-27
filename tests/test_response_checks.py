@@ -120,6 +120,38 @@ async def test_guesses_at_once_or_to_other_spellings_or_next_to_made_up_accounts
         assert (await client.post("/login", json={**BAD, "username": "someone-new"})).status_code == 429
 
 
+SIGN_UP = {"email": "mona@example.com", "password": "Long-pass 1", "phone": "1"}
+
+
+@pytest.mark.parametrize("wsgi", (False, True))
+@pytest.mark.parametrize("options, count, change, answered", (
+    ({}, 8, lambda i: {"phone": f"0100123{1000 + i}"}, 8),  # the phone is being corrected
+    ({}, 20, lambda i: {"phone": f"0100123{1000 + i}"}, 12),  # the address still has its limit
+    ({}, 8, lambda i: {"password": f"guess {i}"}, 3),
+    ({}, 8, lambda i: {"code": f"x{i}"}, 3),  # a second step
+    ({}, 8, lambda i: {"step": 1000 + i}, 3),  # a second step under another name
+    ({}, 20, lambda i: {"email": f"u{i}@example.com"}, 12),  # one password on many accounts
+    ({"paths": {"/form": ["brute-force"]}}, 20, lambda i: {"password": f"weak {i}"}, 20),
+))
+@pytest.mark.asyncio
+async def test_a_form_sent_again_with_the_same_password_is_no_new_guess(wsgi, options, count, change, answered):
+    options = {"mode": "block", "login_limit": 3, **options}
+    if wsgi:
+        def form(environ, start_response):
+            start_response("400 Bad Request", [])
+            return [b"{}"]
+
+        client = Client(WiqaWSGIMiddleware(form, **options))
+        statuses = [client.post("/form", json={**SIGN_UP, **change(i)}, environ_base={"REMOTE_ADDR": PEER[0]}).status_code
+                    for i in range(count)]
+    else:
+        app = _app(**options)
+        app.post("/form")(lambda: JSONResponse({}, 400))
+        async with _client(app) as client:
+            statuses = [(await client.post("/form", json={**SIGN_UP, **change(i)})).status_code for i in range(count)]
+    assert statuses.count(400) == answered
+
+
 @pytest.mark.asyncio
 async def test_expired_tokens_never_count_as_failed_logins():
     async with _client(_app(mode="block", login_limit=2)) as client:

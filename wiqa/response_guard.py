@@ -12,6 +12,7 @@ Pure functions; the middlewares feed them the request and the response, core.Eng
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from typing import Any, Iterable, Mapping
@@ -20,6 +21,8 @@ SECRET_KEY = re.compile(r"(^|[_\-.])(pass(word|phrase)?|passwd|pwd|otp|pin|passc
                         r"|[a-z]Pass(word|phrase)$",
                         re.IGNORECASE)
 LOGIN_FAILURE_STATUS = (400, 401, 403)
+# also what a form says about a mistake in any other field
+FORM_MISTAKE_STATUS = (400,)
 MAX_INSPECTED_ERROR_BODY = 256_000
 _LEAK_PATTERNS = (
     ("traceback", re.compile(r"Traceback \(most recent call last\)")),
@@ -64,6 +67,10 @@ ACCOUNT_KEY = re.compile(r"^(e?-?mail|user(_?name)?|login|phone|mobile|account|i
 
 # So many different accounts in one request hide the one the app reads: they count as one.
 MOST_ACCOUNTS = 8
+MANY_ACCOUNTS = "*"
+# What a second step asks for, by its name or by its look: whoever guesses it sends the same password each time.
+_CODE_KEY = re.compile(r"code|token|otp|pin|answer|secret|2fa|mfa", re.IGNORECASE)
+_SHORT_NUMBER = re.compile(r"\s*\d{4,8}\s*", re.ASCII)
 
 
 def login_accounts(body: Any, form_pairs: Iterable[tuple[str, str]]) -> list[str]:
@@ -71,7 +78,21 @@ def login_accounts(body: Any, form_pairs: Iterable[tuple[str, str]]) -> list[str
     names = [str(value).strip().lower()[:200] for key, value in list(form_pairs) + _entries(body)
              if isinstance(key, str) and isinstance(value, (str, int)) and ACCOUNT_KEY.match(key)]
     accounts = list(dict.fromkeys(filter(None, names)))
-    return ["*"] if len(accounts) > MOST_ACCOUNTS else accounts
+    return [MANY_ACCOUNTS] if len(accounts) > MOST_ACCOUNTS else accounts
+
+
+def login_mark(body: Any, form_pairs: Iterable[tuple[str, str]], accounts: list[str]) -> str:
+    """A mark of the secrets a login attempt tries, or "" when it names no account.
+
+    For the same account after a form mistake they are no new guess. Two bytes of a hash: enough to tell guesses apart, too
+    little to learn the password from.
+    """
+    if not accounts or accounts[0] == MANY_ACCOUNTS:
+        return ""
+    tried = [(key, value) for key, value in list(form_pairs) + _entries(body) if isinstance(key, str) and (
+        SECRET_KEY.search(key) or _CODE_KEY.search(key)
+        or (isinstance(value, (str, int)) and _SHORT_NUMBER.fullmatch(str(value))))]
+    return hashlib.sha256(repr(tried).encode("utf-8", "backslashreplace")).hexdigest()[:4]
 
 
 def leak_detail(body: bytes) -> str | None:
