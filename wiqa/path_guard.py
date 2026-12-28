@@ -88,7 +88,9 @@ def _addressed(value: str) -> set[str]:
     start = _FILE_ADDRESS.match(value)
     if start is None:
         return set()
-    rest = value[start.end():].strip().rstrip(">")
+    rest = value[start.end():].strip()
+    if "<" in start.group():
+        rest = rest.removesuffix(">").strip()
     found = set()
     for address in (rest, rest.split("#", 1)[0]):
         path = "/" + address[2:].partition("/")[2] if address.startswith("//") else address  # without the host

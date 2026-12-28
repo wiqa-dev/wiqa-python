@@ -217,6 +217,7 @@ def test_a_file_named_as_an_address_is_judged(tmp_path, spelled):
     """urlopen() opens files too when the user sends file:///etc/passwd."""
     path_guard.install()
     (tmp_path / "secret.txt").write_text("TOP")
+    (tmp_path / "a").mkdir()
     sent = spelled(_address(tmp_path / "secret.txt"))
     assert urllib.request.urlopen(sent).read() == b"TOP"
     inputs = context.collect([("url", sent)], None, [], "/", [])
