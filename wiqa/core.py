@@ -137,6 +137,7 @@ class Engine:
         self._proxy_warned = False
         self.logins = ban.BanList(login_limit, login_minutes)
         self.login_sprays = ban.BanList(login_limit * LOGIN_SPRAY_FACTOR if login_limit else None, login_minutes)
+        self.form_mistakes = ban.BanList(1 if login_limit else None, login_minutes)
         self.hide_errors = hide_errors
         self.trusted_proxies = max(1, trusted_proxies)
         self.max_upload = max_upload
@@ -359,18 +360,25 @@ class Engine:
         return 0.0
 
     @context.harmless()
-    def record_login(self, ip: str | None, path: str, status: int, ref: str, accounts: list[str]) -> None:
+    def record_login(self, ip: str | None, path: str, status: int, ref: str, accounts: list[str],
+                     mark: str = "") -> None:
         """A login attempt finished with this status (0: nobody knows, the count stays).
 
         Two counts per address: failures for one account (a success on that same account clears them, so a
         user's typos are forgiven), and all failures whatever the account, never cleared by a success, with
         a higher limit. An attacker who logs into their own account between guesses at someone else's, or who
-        tries many accounts, is still locked.
+        tries many accounts, is still locked. A 400 for secrets that were tried on an account before is a mistake
+        in another field of the form: it does not count for that account, only for the address.
         """
         worked, failed = 200 <= status < 300, not status or status in response_guard.LOGIN_FAILURE_STATUS
         counts = self._login_counts(ip, path, accounts)
         forgiven = worked and len(accounts) == 1  # with several, nobody knows whose login worked
         locked = False
+        if mark and status in response_guard.FORM_MISTAKE_STATUS:
+            again = [one for one in counts[1:] if not self.form_mistakes.strike(ip, f"{one[1]} {mark}")]
+            for bans, key in again if self._login_locks(path) else ():
+                bans.take_back(key)
+            counts = [one for one in counts if one not in again]
         if self._login_locks(path):
             if failed:
                 locked = any(bans.remaining(ip, key) > 0 for bans, key in counts)

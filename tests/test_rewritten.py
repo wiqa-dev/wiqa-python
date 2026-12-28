@@ -30,6 +30,18 @@ def _found(sent: str, statement: str, dialect: str = "postgresql") -> list:
     pytest.param("x&#39; or &#x27;1&apos;=&#39;1", ATTACK, id="read as HTML"),
     pytest.param(ATTACK, "x\\' or \\'1\\'=\\'1", id="escaped for another server"),
     pytest.param("é" + ATTACK, "É" + ATTACK.upper(), id="upper case, not ASCII"),
+    pytest.param("\u0623\u062d\u0645\u062f' or '1'='1", "\u0627\u062d\u0645\u062f' or '1'='1", id="another alef"),
+    pytest.param("x' or '\u0623\u0649\u0629'='\u0627", "x' or '\u0627\u064a\u0647'='\u0627", id="other Arabic letters in the attack too"),
+    pytest.param("\u0645\u064f\u062d' or '\u0645\u064f'='\u0645", "\u0645\u062d' or '\u0645'='\u0645", id="no Arabic vowels"),
+    pytest.param("x' or \u0661=\u0661", "x' or 1=1", id="Arabic digits as Latin ones"),
+    pytest.param("x\uff07 or \uff11=1", "x' or 1=1", id="full width signs as usual ones"),
+    pytest.param("x\u2019 or 1=1", "x' or 1=1", id="a curly quote as a straight one"),
+    pytest.param("jos\u00e9' or '\u00e9'='e", "jose' or 'e'='e", id="no accents"),
+    pytest.param("a.b_c' or 1=1", "a b c' or 1=1", id="another name before it"),
+    pytest.param("0100' or 1=1", "100' or 1=1", id="no zeros in front"),
+    pytest.param("x' or 1=1 or 'abc'='abcdefgh", "x' or 1=1 or 'abc'='", id="cut at a length"),
+    pytest.param("x' or 1=1 -- and more", "x' or 1=1 -- an", id="cut after a comment"),
+    pytest.param(" -- 1=1 ro 'x", "x' or 1=1 -- ", id="turned around"),
 ])
 def test_a_value_the_app_rewrote_is_still_the_users(sent: str, used: str) -> None:
     assert _found(sent, f"SELECT * FROM users WHERE name = '{used}'")

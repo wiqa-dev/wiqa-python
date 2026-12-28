@@ -30,7 +30,7 @@ from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, 
 from .detect import Finding
 from .middleware import QueryPairs
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
-from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_accounts
+from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_accounts, login_mark
 
 __all__ = ["WiqaWSGIMiddleware"]
 
@@ -106,6 +106,7 @@ class WiqaWSGIMiddleware:
         body, form_pairs, form, too_large = _buffer_body(environ, engine.max_body, engine.max_upload, ref)
         login_attempt = engine.logins.enabled and is_login_attempt(body, form_pairs)
         accounts = login_accounts(body, form_pairs) if login_attempt else []
+        mark = login_mark(body, form_pairs, accounts) if login_attempt else ""
         locked = engine.login_locked_seconds(ip, path, login_attempt, accounts)
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
@@ -190,9 +191,9 @@ class WiqaWSGIMiddleware:
             if login_attempt:
                 crashed = isinstance(sys.exc_info()[1], Exception)  # the server answers 500
                 if status or crashed or held.headers is not None:
-                    engine.record_login(ip, path, status or (500 if crashed else 0), ref, accounts)
+                    engine.record_login(ip, path, status or (500 if crashed else 0), ref, accounts, mark)
                 else:  # an app written as a generator says it when the server asks for the first piece
-                    held.on_status = lambda late: engine.record_login(ip, path, late, ref, accounts)
+                    held.on_status = lambda late: engine.record_login(ip, path, late, ref, accounts, mark)
 
 
 def _is_whole(result: Any, environ: Environ) -> bool:
