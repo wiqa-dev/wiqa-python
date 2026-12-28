@@ -7,13 +7,14 @@ import shlex
 import socket
 import subprocess
 import sys
+import urllib.request
 from urllib.parse import urlsplit
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from wiqa import WiqaMiddleware
+from wiqa import WiqaMiddleware, context, path_guard
 from wiqa.command_guard import check_argv, check_shell
 from wiqa.context import RequestInputs
 from wiqa.path_guard import check as check_path
@@ -200,3 +201,43 @@ def test_options_after_double_dash_are_data():
     # Arabic text that starts with dashes is never an option; a real ASCII option before "--" is
     assert check_argv(["convert", "--ملاحظة--", "out.png"], _inputs("--ملاحظة--")) == []
     assert check_argv(["convert", "--output=/etc/x", "out.png"], _inputs("--output=/etc/x"))
+
+
+def _address(path):
+    return "file:///" + str(path).replace("\\", "/").lstrip("/")
+
+
+@pytest.mark.parametrize("spelled", [
+    lambda url: url, lambda url: "FILE" + url[4:], lambda url: f"  {url} ", lambda url: f"<URL:{url}>", lambda url: f"< URL: {url} >",
+    lambda url: url.replace("file:///", "file://localhost/"), lambda url: url.replace("file:///", "file:/"),
+    lambda url: url.replace("secret", "%73ecret"), lambda url: url + "#part",
+    lambda url: url.replace("/secret.txt", "/a/../secret.txt"),
+])
+def test_a_file_named_as_an_address_is_judged(tmp_path, spelled):
+    """urlopen() opens files too when the user sends file:///etc/passwd."""
+    path_guard.install()
+    (tmp_path / "secret.txt").write_text("TOP")
+    (tmp_path / "a").mkdir()
+    sent = spelled(_address(tmp_path / "secret.txt"))
+    assert urllib.request.urlopen(sent).read() == b"TOP"
+    inputs = context.collect([("url", sent)], None, [], "/", [])
+    inputs.mode = "block"
+    token = context.activate(inputs)
+    try:
+        with pytest.raises(context.WiqaBlocked):
+            urllib.request.urlopen(sent)
+    finally:
+        context.deactivate(token)
+
+
+def test_a_file_the_app_names_as_an_address_opens(tmp_path):
+    path_guard.install()
+    (tmp_path / "prices.txt").write_text("fine")
+    for sent in ("file:///etc/hosts", "file:", "file://", "file:///", "file: the report", "prices.txt", _address(tmp_path)):
+        inputs = context.collect([("url", sent)], None, [], "/", [])
+        inputs.mode = "block"
+        token = context.activate(inputs)
+        try:
+            assert urllib.request.urlopen(_address(tmp_path / "prices.txt")).read() == b"fine"
+        finally:
+            context.deactivate(token)
