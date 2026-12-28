@@ -87,6 +87,8 @@ def column_values(sql: str, params: Any, mysql: bool = False) -> list[tuple[str,
     def value_of(written: str, marks: int) -> Any:
         index = cursor[0]
         cursor[0] += marks
+        if not written:
+            return ""  # a statement may hold thousands of these
         item = _first_item(written, mysql)
         if re.fullmatch(r"\$\d+", item):
             index = int(item[1:]) - 1
