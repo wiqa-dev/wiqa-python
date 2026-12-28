@@ -6,7 +6,8 @@ path and either
   * the user supplied the start of the path and it is absolute (/etc/passwd, C:\\..., ~/.ssh) or
     climbs with "..", or
   * the app supplied the start (uploads/ + name) and the final path ends up outside that folder, or
-  * the user value carries a NUL byte.
+  * the user value carries a NUL byte, or
+  * the user named the file as an address (file:///etc/passwd), which urllib opens.
 A name like "report.pdf", Arabic file names, or "a/../b" that stays inside the folder never fire.
 """
 from __future__ import annotations
@@ -24,7 +25,8 @@ from .detect import Finding
 
 _DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
 _SEPARATORS = re.compile(r"[\\/]")
-_PATH_USER = re.compile(r"\x00|\.\.|^[/\\~]|^[A-Za-z]:[\\/]|%")  # user text that can make a path escape
+_FILE_ADDRESS = re.compile(r"^\s*<?\s*(?:url:)?\s*file:", re.I)  # as urllib reads it, "<URL:file:///x>" included
+_PATH_USER = re.compile(r"\x00|\.\.|^[/\\~]|^[A-Za-z]:[\\/]|%|(?i:" + _FILE_ADDRESS.pattern + ")")  # user text that can make a path escape
 _local = threading.local()
 _originals: dict[str, Callable[..., Any]] = {}
 
@@ -81,6 +83,20 @@ def _canonical(value: str) -> str:
     return os.path.abspath(plain)
 
 
+def _addressed(value: str) -> set[str]:
+    """The paths that file:///etc/passwd may stand for: urllib opens those."""
+    start = _FILE_ADDRESS.match(value)
+    if start is None:
+        return set()
+    rest = value[start.end():].strip().rstrip(">")
+    found = set()
+    for address in (rest, rest.split("#", 1)[0]):
+        path = "/" + address[2:].partition("/")[2] if address.startswith("//") else address  # without the host
+        for variant in (path, unquote(path)):
+            found.add(variant[1:].replace("|", ":", 1) if re.match(r"^/[A-Za-z][:|]", variant) and os.name == "nt" else variant)
+    return found
+
+
 def _chosen_whole(path: str, users: list[str]) -> Finding | None:
     r"""os.path.join(folder, user) with an absolute user value drops the folder, and Path.resolve() or
     abspath() rewrite the slashes ("C:/Windows/win.ini" opens as C:\Windows\win.ini), so the user's text is
@@ -90,7 +106,7 @@ def _chosen_whole(path: str, users: list[str]) -> Finding | None:
     except (ValueError, OSError):
         return None
     for value in users:
-        for variant in {value, unquote(value)}:
+        for variant in {value, unquote(value), *_addressed(value)}:
             if not _ABSOLUTE.match(variant) or not _PATH_MARKS.sub("", variant):
                 continue
             try:
