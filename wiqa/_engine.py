@@ -185,15 +185,15 @@ def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
     return _result(call(OP_SQL, [sql, dialect, *hits])) if hits else None
 
 
-# Statements longer than this are judged inside the engine: what an app may make of the texts is not brought here then.
+# For a statement longer than this, what an app may make of the texts is not brought here.
 _LONG_STATEMENT = 20_000
 
 
 def check_rewritten(sql: str, users: Iterable[str], dialect: str = "", made: Callable[[], list[str]] | None = None) -> Result:
     """The statement against what the app may have made of these texts. made(): their forms, when somebody keeps them."""
-    if len(sql) > _LONG_STATEMENT:
-        return _result(call(OP_REWRITTEN, [lower(sql), dialect, *users]))
-    return check_sql(lower(sql), made() if made else forms(users, "sql", len(sql) * 3), dialect)
+    if made and len(sql) <= _LONG_STATEMENT:
+        return check_sql(lower(sql), made(), dialect)
+    return _result(call(OP_REWRITTEN, [lower(sql), dialect, *users]))
 
 
 def check_template(source: str, users: Iterable[str], syntax: str) -> Result:

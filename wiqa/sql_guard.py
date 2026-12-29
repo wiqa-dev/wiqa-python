@@ -82,7 +82,7 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     finding, clean = inputs.first_of(
         lambda: None if passed else _as_finding(_engine.check_sql(sql, inputs.strings, dialect)),
         lambda: _as_finding(_engine.check_rewritten(sql, inputs.strings, dialect, lambda: inputs.forms("sql", len(sql)))),
-        lambda: stored.second_order(inputs, lambda values: _as_finding(judge(sql, values, dialect))))
+        lambda: stored.second_order(inputs, f"{'known' if passed else 'new'} {key}", lambda values: _as_finding(judge(sql, values, dialect))))
     if clean:
         _remember(key, inputs)
     return [] if finding is None else [finding]

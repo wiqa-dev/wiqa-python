@@ -27,6 +27,7 @@ MAX_STORED = 20_000            # risky texts kept
 MAX_STORED_CHARS = 8_000_000   # their total length (the same budget as a request's own text)
 MAX_NODES = 500_000            # values visited per result
 MAX_DEPTH = 6
+MAX_PASSED = 1000              # statements remembered as judged
 MIN_LEN = 3
 RISKY = re.compile(r"""['"`;|&$<>]|--|/\*|#|\(\s*select\b|\bunion\b""", re.IGNORECASE)
 
@@ -74,16 +75,23 @@ def _absorb(inputs, node, depth, remaining):
 
 
 @context.harmless()
-def second_order(inputs: context.RequestInputs | None,
+def second_order(inputs: context.RequestInputs | None, about: str,
                  judge: Callable[[list[str]], Finding | None]) -> Finding | None:
-    """The second-order finding for a statement or a command, or None. judge(values) -> Finding."""
+    """The second-order finding for a statement or a command, or None. judge(values) -> Finding.
+    about: what is judged. The same one again, with nothing read back since it passed, has the same answer."""
     if inputs is None or not inputs.stored:
+        return None
+    kept = len(inputs.stored)
+    passed = inputs.cache.setdefault("stored_passed", {})  # -> how many texts were kept then; none ever goes
+    if passed.get(about) == kept:
         return None
     fresh = set(inputs.strings)
     stored = [s for s in inputs.stored if s not in fresh]  # the user's own text is a first-order case
     if not stored:
         return None
     finding = judge(stored)
+    if finding is None and len(passed) < MAX_PASSED:
+        passed[about] = kept
     return Finding("second-order-injection", finding.location, finding.kind) if finding else None
 
 
