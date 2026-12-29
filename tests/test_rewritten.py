@@ -162,3 +162,17 @@ def test_a_body_is_refused_at_the_door_at_the_very_same_depth_when_it_is_read_la
                 body = make(body)
             whole = context.collect([], body, [], "/", [])
             assert context.collect([], body, [], "/", [], lazy=True).overflow == whole.overflow, depth
+
+
+def test_rows_looked_at_together_keep_what_rows_looked_at_one_by_one_keep():
+    import random
+    dice = random.Random(5)
+    words = ["a", "ab", "union", "UNION", "unions", "reunion", "(", "select", " select", "( select", "-", "--", "/", "*", "/*", "'", "x'y", "محمد", "", None, 5, b"'", 1.5, "#1", "&", "a\0b"]
+    for _ in range(3000):
+        rows = [tuple("".join(filter(lambda w: isinstance(w, str), dice.choices(words, k=2))) if dice.random() < .4 else dice.choice(words)
+                      for _ in range(3)) for _ in range(dice.randint(0, 4))]
+        together, apart = RequestInputs(), RequestInputs()
+        stored.absorb(together, rows)
+        for row in rows:
+            stored.absorb(apart, row)
+        assert list(together.stored) == list(apart.stored), rows

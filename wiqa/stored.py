@@ -27,6 +27,7 @@ MAX_STORED = 20_000            # risky texts kept
 MAX_STORED_CHARS = 8_000_000   # their total length (the same budget as a request's own text)
 MAX_NODES = 500_000            # values visited per result
 MAX_DEPTH = 6
+MAX_ROWS_AT_ONCE = 1000
 MAX_PASSED = 1000              # statements remembered as judged
 MIN_LEN = 3
 RISKY = re.compile(r"""['"`;|&$<>]|--|/\*|#|\(\s*select\b|\bunion\b""", re.IGNORECASE)
@@ -60,6 +61,14 @@ def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
     """Keep the risky text found in a database result: rows, a document, or a list of them."""
     if inputs is None or result is None:
         return
+    if type(result) is list and len(result) <= MAX_ROWS_AT_ONCE and all(type(row) is tuple for row in result):
+        texts = [value for row in result for value in row if value is not None and type(value) not in _PLAIN]
+        if all(type(text) is str for text in texts):
+            # one look at all of them: what RISKY finds in a text it finds in their line too
+            if texts and RISKY.search("\0".join(texts)):
+                for text in dict.fromkeys(texts):
+                    _keep(inputs, text)
+            return
     _absorb(inputs, result, 0, MAX_NODES)
 
 

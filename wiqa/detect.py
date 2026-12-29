@@ -127,7 +127,11 @@ def scan_query(pairs: list[tuple[str, str]]) -> list[Finding]:
     return _batch(_pairs(pairs, "query"))
 
 
-def scan_request(query_pairs, body, form_pairs, safe_query=False, safe_body=False):
+def scan_request(query_pairs, body, form_pairs, safe_query=False, safe_body=False, flat_body=False):
+    """safe_...: no marker of an attack is in it. flat_body: safe, and it can be neither too deep nor too long."""
+    if safe_query and flat_body and not form_pairs:
+        return []
+
     def events():
         if not safe_query:
             yield from _pairs(query_pairs, "query")

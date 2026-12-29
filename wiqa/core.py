@@ -57,12 +57,13 @@ LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before 
 
 
 class RequestState:
-    __slots__ = ("engine", "path", "ip", "attacked", "safe_body", "unread", "_reference")
+    __slots__ = ("engine", "path", "ip", "attacked", "safe_body", "flat_body", "unread", "_reference")
 
     def __init__(self, engine, path, ip, attacked=False):
         self.engine, self.path, self.ip = engine, path, ip
         self.attacked = attacked
         self.safe_body = False
+        self.flat_body = False
         self.unread = False  # the body was passed on without being judged
         self._reference = None
 
@@ -217,8 +218,9 @@ class Engine:
 
     @context.harmless(list)
     def scan_request(self, query_pairs: list[tuple[str, str]], body: Any,
-                     form_pairs: list[tuple[str, str]], path: str = "/", safe_query: bool = False, safe_body: bool = False) -> list[Finding]:
-        findings = scan_request(query_pairs, body, form_pairs, safe_query, safe_body)
+                     form_pairs: list[tuple[str, str]], path: str = "/", safe_query: bool = False, safe_body: bool = False,
+                     flat_body: bool = False) -> list[Finding]:
+        findings = scan_request(query_pairs, body, form_pairs, safe_query, safe_body, flat_body)
         return [f for f in findings if not self.allows_html(path, f)] if findings else findings
 
     @context.harmless()

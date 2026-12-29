@@ -112,7 +112,7 @@ class WiqaWSGIMiddleware:
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
-        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
+        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body, ref.flat_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         findings = engine.refused(findings, path, ip, ref)
