@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from wiqa import command_guard, sql_guard
+from wiqa import command_guard, context, sql_guard, stored
 from wiqa.context import RequestInputs
 
 ATTACK = "x' or '1'='1"
@@ -102,3 +102,24 @@ def test_a_long_request_does_not_make_its_statements_slow() -> None:
     for i in range(50):
         sql_guard.check(f"SELECT * FROM t WHERE id = $1 AND n = {i}", inputs, "postgresql")
     assert time.perf_counter() - started < 4
+
+
+def test_a_statement_judged_a_moment_ago_is_judged_again_when_more_was_sent_or_read_back():
+    attack = "' OR 1=1 --"
+    sql = f"SELECT * FROM moments WHERE name = '{attack}'"
+
+    def fresh():
+        inputs = context.collect([("q", "shoes")], None, [], "/", [], lazy=True)
+        assert sql_guard.check(sql, inputs, "sqlite") == []
+        assert sql_guard.check(sql, inputs, "sqlite") == []
+        return inputs
+
+    late = fresh()
+    late.add_form([("name", attack)])
+    assert sql_guard.check(sql, late, "sqlite")
+    pushed = fresh()
+    pushed.strings.append(attack)
+    assert sql_guard.check(sql, pushed, "sqlite")
+    read = fresh()
+    stored.absorb(read, [(attack,)])
+    assert sql_guard.check(sql, read, "sqlite")

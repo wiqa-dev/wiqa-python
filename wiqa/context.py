@@ -584,7 +584,7 @@ def _within_budget(source) -> bool:
         total += len(value) * 4
         if total > MAX_TOTAL_CHARS:
             return False
-        if "%" in value or ";" in value or value.lstrip()[:1] in ("{", "["):
+        if "%" in value or value.lstrip()[:1] in ("{", "["):
             return False
         operators += value.count("$")
         trimmed = value.strip()

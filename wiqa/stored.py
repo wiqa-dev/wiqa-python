@@ -32,6 +32,9 @@ MIN_LEN = 3
 RISKY = re.compile(r"""['"`;|&$<>]|--|/\*|#|\(\s*select\b|\bunion\b""", re.IGNORECASE)
 
 
+_PLAIN = frozenset((int, float, bool, bytes))  # most values of a row: nothing in them to read
+
+
 def _keep(inputs: context.RequestInputs, text: str) -> None:
     if len(text) < MIN_LEN or text in inputs.stored or not RISKY.search(text):
         return
@@ -58,6 +61,8 @@ def _absorb(inputs, node, depth, remaining):
         return remaining
     if isinstance(node, str):
         _keep(inputs, node)
+        return remaining
+    if node is None or type(node) in _PLAIN:
         return remaining
     if isinstance(node, dict):
         values = node.values()

@@ -74,6 +74,12 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     """Judged by the Rust engine (the same one wiqa-node uses): user text that changes the statement,
     or text read back from the database earlier in this request that does (second-order injection).
     The whole statement is judged, however long: a cap would let a padded value slip through."""
+    strings = inputs.strings
+    # the very same statement again, with nothing more sent or read back since it passed in this request
+    now = (sql, dialect, len(strings), len(inputs.stored))
+    before = inputs.cache.get("sql_judged")
+    if before is not None and before[0] is strings and before[1] == now:
+        return []
     key = f"{dialect} {sql}"
     passed = key in _known
     judge = _engine.check_rewritten if passed else _engine.check_sql
@@ -86,6 +92,7 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
         lambda: stored.second_order(inputs, f"{'known' if passed else 'new'} {key}", lambda values: _as_finding(judge(sql, values, dialect))))
     if clean:
         _remember(key, inputs)
+        inputs.cache["sql_judged"] = (strings, now)
     return [] if finding is None else [finding]
 
 
