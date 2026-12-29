@@ -196,3 +196,10 @@ def test_the_fast_look_at_a_stored_text_answers_as_the_pattern_does():
     for _ in range(60_000):
         text = "".join(dice.choices(words, k=dice.randint(0, 6)))
         assert stored.risky(text) == (stored.RISKY.search(text) is not None), text
+
+def test_the_texts_the_engine_is_not_sent_are_nothing_in_the_essence():
+    from wiqa import _engine
+    for text in ("name", "Order", "UNION", "0100", "a1", "null", "x", "7", "sleep", "ordering"):
+        assert _engine.essence([text]).strip("\x00\x01\n") == _engine.call(_engine.OP_ESSENCE, [text]).strip("\x00\x01\n"), text
+    assert _engine.essence_kept(["x' or 1=1", "name"]) == _engine.essence(["x' or 1=1"])
+    assert "union" in _engine.essence(["name", "UNION"])

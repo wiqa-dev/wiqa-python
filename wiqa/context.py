@@ -458,7 +458,11 @@ class _LazyInputs(RequestInputs):
         essence = self.cache.get("unread_essence")
         if essence is None:
             from . import _engine
-            essence = self.cache["unread_essence"] = _engine.essence(self._texts)
+            agent = next((value for name, value in self._source[4] if name == b"user-agent"), None)
+            agent = agent.decode("latin-1") if isinstance(agent, bytes) else None
+            essence = _engine.essence_kept([agent]) if agent else ""
+            essence += _engine.essence([text for text in self._texts if text != agent])
+            self.cache["unread_essence"] = essence
         return essence
 
 

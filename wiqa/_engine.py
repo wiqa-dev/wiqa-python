@@ -201,7 +201,28 @@ def _cores(sql: str) -> tuple[str, ...]:
 
 def essence(users: Iterable[str]) -> str:
     """What is left of these texts when all that an app may add, drop or spell in another way is gone."""
-    return call(OP_ESSENCE, users)
+    texts = [u for u in users if not (u.isalnum() and u.isascii() and u.lower() not in _SQL_WORDS)]
+    return call(OP_ESSENCE, texts) if texts else ""
+
+
+# sql::meaningful is false for an ASCII word that is not one of its keywords, and then the text is nothing in the essence.
+_SQL_WORDS = frozenset(
+    "or and not union select insert update delete drop exec execute sleep benchmark waitfor having order group limit "
+    "offset like null into from where".split())
+_LONGEST_KEPT = 512
+
+
+@functools.lru_cache(maxsize=1000)
+def _essence_of(text: str) -> str:
+    return essence((text,))
+
+
+def essence_kept(texts: list[str]) -> str:
+    """essence() for texts that many requests share: the browser's name, rows of the app's own tables. Never for what a
+    user typed: these stay in memory."""
+    if len(texts) > 50:
+        return essence(texts)
+    return "".join([_essence_of(t) if len(t) <= _LONGEST_KEPT else essence((t,)) for t in texts])
 
 
 def may_be_rewritten(sql: str, of: Callable[[], str]) -> bool:

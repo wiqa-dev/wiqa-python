@@ -66,7 +66,7 @@ def essence(inputs: context.RequestInputs) -> str:
     kept = len(inputs.stored)
     count, text = inputs.cache.get("stored_essence", (0, ""))
     if count != kept:
-        text += _engine.essence(list(inputs.stored)[count:])
+        text += _engine.essence_kept(list(inputs.stored)[count:])
         inputs.cache["stored_essence"] = (kept, text)
     return text
 
