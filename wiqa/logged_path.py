@@ -14,17 +14,22 @@ _BEFORE_A_SECRET = re.compile(
     r"(?:^|[-_.])(?:resets?|tokens?|verify|verification|confirm|confirmation|activate|activation|invite|invites|invitations?"
     r"|magic[-_]?link|unsubscribe|recover|recovery|secrets?|otp|api[-_]?keys?|sessions?)(?:\Z|[-_.])", re.I | re.A)
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I | re.A)
-_LONG = re.compile(r"(?=[0-9]*[A-Za-z])(?=[A-Za-z]*[0-9])[A-Za-z0-9]{16}")
-# letters and numbers that take turns, which "iphone15pro" does not do: a secret written with - and _ in between
-_MIXED = re.compile(r"(?=[A-Za-z0-9]{6})(?:[A-Za-z]+[0-9]+[A-Za-z]+[0-9]|[0-9]+[A-Za-z]+[0-9]+[A-Za-z])")
-_SHORTEST_MIXED = 16
+_RUNS = re.compile(r"[A-Za-z0-9]{6,}")
+_TURNS = re.compile(r"[A-Za-z]+|[0-9]+")
+_LONG = 16  # a secret in one piece, or the shortest written with - and _ in between
 _ENCODED = re.compile(r"%[0-9A-Fa-f]{2}")
 _CAMEL = re.compile(r"([a-z])([A-Z])")
 
 
 def _looks_random(part: str) -> bool:
     text = _ENCODED.sub("-", part)  # a letter of another alphabet
-    return bool(_UUID.search(text) or _LONG.search(text) or (len(text) >= _SHORTEST_MIXED and _MIXED.search(text)))
+    if _UUID.search(text):
+        return True
+    for run in _RUNS.findall(text):
+        turns = len(_TURNS.findall(run))  # letters and numbers take turns more often than in "iphone15pro"
+        if turns > 1 and (len(run) >= _LONG or (turns > 3 and len(text) >= _LONG)):
+            return True
+    return False
 
 
 def hider(hide_paths: Iterable[str] | None = None) -> Callable[[str], str]:
