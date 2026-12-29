@@ -561,7 +561,6 @@ def collect(query_pairs, body, form_pairs, path, headers, *, lazy=False) -> Requ
 def _plain_texts(source) -> list[str] | None:
     """All that was sent, or None when it has to be read at once: near a limit, or with a text inside another."""
     query, body, form, path, headers = source
-    operators = 0
     pending = [(body, 0)] if body is not None else []
     texts = [v for pair in (*query, *form) for v in pair]
     if path and path != "/":
@@ -578,30 +577,38 @@ def _plain_texts(source) -> list[str] | None:
             texts.append(value if isinstance(value, str) else value.decode("latin-1"))
     while pending:
         node, depth = pending.pop()
-        if depth > MAX_DEPTH:
+        if depth >= MAX_DEPTH:  # what is in it may be too deep
             return None
         if isinstance(node, dict):
-            operators += sum(str(k).count("$") for k in node)
-            texts.extend(str(k) for k in node)
-            pending.extend((v, depth + 1) for v in node.values())
+            texts.extend(map(str, node))
+            children = node.values()
         elif isinstance(node, list):
-            pending.extend((v, depth + 1) for v in node)
-        elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
-            texts.append(str(node))
+            children = node
+        else:
+            children = (node,)
+            depth -= 1
+        for value in children:
+            if isinstance(value, str):
+                texts.append(value)
+            elif isinstance(value, (dict, list)):
+                pending.append((value, depth + 1))
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                texts.append(str(value))
     # Without nested encodings, raw + stripped + lower is at most four times the text
     # (lower can expand Unicode). Near a limit, retain the exact deduplicated calculation.
     line = "\0".join(texts)
-    if len(line) * 4 > MAX_TOTAL_CHARS or operators + line.count("$") >= MAX_OPERATOR_VALUES or "%" in line:
+    if len(line) * 4 > MAX_TOTAL_CHARS or line.count("$") >= MAX_OPERATOR_VALUES or "%" in line:
         return None
     if ("{" in line or "[" in line) and any(text.lstrip()[:1] in ("{", "[") for text in texts):
         return None
     # Nested JSON and base64 can add operators or reach the depth limit.
-    if _MAY_BE_BASE64.search(line) and any(_is_base64(text.strip()) for text in texts):
-        return None
+    for found in _MAY_BE_BASE64.finditer(line):
+        if _is_base64(found.group(1)):
+            return None
     return texts
 
 
-_MAY_BE_BASE64 = re.compile(r"(?:^|\0)\s*[A-Za-z0-9+/_-]{6,}={0,2}\s*(?:\0|\Z)")
+_MAY_BE_BASE64 = re.compile(r"(?:^|\0)\s*([A-Za-z0-9+/_-]{6,}={0,2})\s*(?=\0|\Z)")
 
 
 def _is_base64(trimmed: str) -> bool:

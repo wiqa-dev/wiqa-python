@@ -102,8 +102,16 @@ def _is_nothing_to(sql: str, inputs: context.RequestInputs) -> bool:
     """Can nothing that was sent or read back stand in this statement as an attack? Asked of one that passed before, where only
     an attack by itself counts, and while nobody read the request: True is certain, and spares reading it."""
     sent = inputs.unread_essence()
-    return (sent is not None and not _engine.may_be_rewritten(sql, lambda: sent)
-            and not _engine.may_be_rewritten(sql, lambda: stored.essence(inputs)))
+    if sent is None:
+        return False
+    # the very same statement again, with nothing more read back
+    now = (sql, len(inputs.stored))
+    if inputs.cache.get("nothing_to") == now:
+        return True
+    if _engine.may_be_rewritten(sql, lambda: sent) or _engine.may_be_rewritten(sql, lambda: stored.essence(inputs)):
+        return False
+    inputs.cache["nothing_to"] = now
+    return True
 
 
 def _as_finding(result: _engine.Result) -> Finding | None:

@@ -69,7 +69,12 @@ _pack = struct.Struct("<I").pack
 
 
 def _encode(args: Iterable[object]) -> bytes:
-    return b"".join(_pack(len(e)) + e for e in (str(a).encode("utf-8", "replace") for a in args))
+    pieces = []
+    for arg in args:
+        piece = str(arg).encode("utf-8", "replace")
+        pieces.append(_pack(len(piece)))
+        pieces.append(piece)
+    return b"".join(pieces)
 
 
 def call(op: int, args: Iterable[object]) -> str:
@@ -208,8 +213,11 @@ def may_be_rewritten(sql: str, of: Callable[[], str]) -> bool:
     cores = _cores(sql)
     if not cores:
         return False
-    texts = of()
-    return any(core in texts for core in cores)
+    texts = of()  # an empty core stands for too many: it is in every text, and in none too
+    for core in cores:
+        if core in texts:
+            return True
+    return False
 
 
 # For a statement longer than this, what an app may make of the texts is not brought here.

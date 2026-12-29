@@ -83,11 +83,13 @@ def _absorb(inputs, node, depth, remaining):
     else:
         return remaining
     for value in values:
-        if type(value) in _PLAIN or value is None:
+        kind = type(value)
+        if kind is str and depth < MAX_DEPTH:
             remaining -= 1
-        elif type(value) is str and depth < MAX_DEPTH:
+            if len(value) >= MIN_LEN and RISKY.search(value):
+                _keep(inputs, value)
+        elif value is None or kind in _PLAIN:
             remaining -= 1
-            _keep(inputs, value)
         else:
             remaining = _absorb(inputs, value, depth + 1, remaining)
         if remaining <= 0:

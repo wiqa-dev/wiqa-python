@@ -146,3 +146,19 @@ def test_a_statement_that_passed_is_let_through_without_reading_the_request_only
 
 def test_a_short_base64_value_is_read_at_once():
     assert type(context.collect([("a", "JyRuZQ==")], None, [], "/", [], lazy=True)) is context.RequestInputs
+
+
+def test_a_statement_with_too_many_places_for_an_attack_is_always_judged(monkeypatch):
+    from wiqa import _engine
+    monkeypatch.setattr(_engine, "_cores", lambda sql: ("",))
+    assert _engine.may_be_rewritten("SELECT 1", lambda: "")
+
+
+def test_a_body_is_refused_at_the_door_at_the_very_same_depth_when_it_is_read_late():
+    for depth in range(context.MAX_DEPTH - 2, context.MAX_DEPTH + 3):
+        for make in (lambda v: {"a": v}, lambda v: [v]):
+            body = "x"
+            for _ in range(depth):
+                body = make(body)
+            whole = context.collect([], body, [], "/", [])
+            assert context.collect([], body, [], "/", [], lazy=True).overflow == whole.overflow, depth
