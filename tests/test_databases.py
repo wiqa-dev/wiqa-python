@@ -293,7 +293,7 @@ def _my_ways():
 @pytest.mark.parametrize("ways", [_pg_ways, _my_ways])
 def test_every_way_to_read_a_stored_attack(ways):
     for name, (read, use) in ways().items():
-        for row, expected in ((0, None), (1, "sql-injection")):
+        for row, expected in ((0, None), (1, "second-order-injection")):
             answer = asyncio.run(as_ali({}, lambda: use(read(f"SELECT n FROM notes WHERE id = {row}")[0]) and None))
             assert answer == expected, name
 
@@ -340,7 +340,7 @@ def test_every_way_to_read_a_stored_attack_asyncpg_and_aiomysql():
                 await cursor.execute(f"SELECT n FROM notes WHERE n = '{value}'")
 
         for read, use in ((prepared, pg_use), (iterated, pg_use), (by_hand, pg_use), (many, pg_use), (unbuffered, my_use)):
-            for row, expected in ((0, None), (1, "sql-injection")):
+            for row, expected in ((0, None), (1, "second-order-injection")):
                 async def work(read=read, use=use, row=row):
                     await use((await read(f"SELECT n FROM notes WHERE id = {row}"))[0])
                 assert await as_ali({}, work) == expected, read.__name__

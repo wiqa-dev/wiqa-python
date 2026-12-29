@@ -142,6 +142,12 @@ def second_order(inputs: context.RequestInputs | None, about: str,
     return Finding("second-order-injection", finding.location, finding.kind) if finding else None
 
 
+async def _absorbed(answer: Any) -> Any:
+    result = await answer
+    absorb(context.current(), result)
+    return result
+
+
 def watch(original: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a fetch method (fetchone, fetchall, find_one...) so the rows it returns are kept."""
     if getattr(original, "_wiqa_rows", False):
@@ -158,6 +164,8 @@ def watch(original: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(original)
     def rows(*args: Any, **kwargs: Any) -> Any:
         result = original(*args, **kwargs)
+        if inspect.iscoroutine(result):  # asyncpg's prepared statements and cursors: a plain function around an async one
+            return _absorbed(result)
         if isinstance(result, asyncio.Future):  # aiomysql answers fetch* with a finished future
             if result.done() and not result.cancelled() and result.exception() is None:
                 absorb(context.current(), result.result())
