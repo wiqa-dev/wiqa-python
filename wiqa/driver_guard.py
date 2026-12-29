@@ -19,6 +19,7 @@ Queries with placeholders ($1, %s, ?) and parameters never fire, whatever the us
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import gc
@@ -103,7 +104,7 @@ class _AsyncpgCursor:
 
 
 def _query(args: tuple, kwargs: dict) -> Any:
-    return args[0] if args else kwargs.get("query", kwargs.get("command", kwargs.get("operation")))
+    return args[0] if args else kwargs.get("query", kwargs.get("command", kwargs.get("operation", kwargs.get("statement"))))
 
 
 def _params(args: tuple, kwargs: dict) -> Any:
@@ -182,7 +183,8 @@ def _patch_stream(cls: Any) -> None:
                 async for row in rows:
                     yield _kept(row)
             finally:
-                await rows.aclose()
+                if not rows.ag_running:  # the loop is closing down, and closes it by itself
+                    await rows.aclose()
     else:
         @functools.wraps(original)
         def stream(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
@@ -197,6 +199,30 @@ def _patch_stream(cls: Any) -> None:
                 rows.close()
     stream._wiqa = True  # type: ignore[attr-defined]
     cls.stream = stream
+
+
+def _patch_copy(cls: Any) -> None:
+    """psycopg's cursor.copy(): the async one is judged where it is entered, since only there can the database be asked."""
+    original = cls.__dict__.get("copy")
+    if original is None or getattr(original, "_wiqa", False):
+        return
+    if not inspect.isasyncgenfunction(inspect.unwrap(original)):
+        _patch(cls, ("copy",), "postgresql")
+        return
+
+    @contextlib.asynccontextmanager
+    async def judged(self: Any, statement: Any, params: Any, kwargs: dict) -> Any:
+        _check(statement, "postgresql", self, params)
+        for asked in _questions(statement, params, "postgresql", "%s", self):
+            await sql_owner.ask_async(asked, _new_cursor(self))
+        async with original(self, statement, params, **kwargs) as copy:
+            yield copy
+
+    @functools.wraps(original)
+    def copy(self: Any, statement: Any, params: Any = None, **kwargs: Any) -> Any:
+        return judged(self, statement, params, kwargs)
+    copy._wiqa = True  # type: ignore[attr-defined]
+    cls.copy = copy
 
 
 def _patch(cls: Any, methods: tuple[str, ...], dialect: str) -> bool:
@@ -223,7 +249,7 @@ def _install_psycopg() -> list[str]:
         if cls is not None:
             stored.watch_methods(cls, FETCH + ONE_BY_ONE)
             _patch_stream(cls)
-            _patch(cls, ("copy",), "postgresql")
+            _patch_copy(cls)
     return done
 
 
@@ -276,9 +302,9 @@ class _Psycopg2Cursor:
             sql_owner.ask(asked, _new_cursor(self))
         return super().executemany(query, vars_list)  # type: ignore[misc]
 
-    def copy_expert(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
-        _check(sql, "postgresql", self)
-        return super().copy_expert(sql, *args, **kwargs)  # type: ignore[misc]
+    def copy_expert(self, *args: Any, **kwargs: Any) -> Any:
+        _check(args[0] if args else kwargs.get("sql"), "postgresql", self)
+        return super().copy_expert(*args, **kwargs)  # type: ignore[misc]
 
     def fetchone(self) -> Any:
         return _kept(super().fetchone())  # type: ignore[misc]

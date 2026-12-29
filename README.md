@@ -228,7 +228,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 900 tests
+.venv/bin/python -m pytest -q            # 902 tests
 ```
 
 ## Limits

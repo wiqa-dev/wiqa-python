@@ -378,3 +378,25 @@ def test_statements_that_do_not_go_through_execute():
         assert await as_ali({"id": "1"}, lambda: pg.copy_from_query(sql("1"), output=io.BytesIO())) == "COPY 1"
         await pg.close()
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("mode", ["block", "monitor"])
+def test_async_copy_asks_whose_a_record_is(mode):
+    import psycopg
+
+    async def copied(record):
+        connection = await psycopg.AsyncConnection.connect(dbname="wiqa", autocommit=True, **PG)
+        async with connection, connection.cursor() as cursor:
+            await cursor.execute("DROP TABLE IF EXISTS orders")
+            await cursor.execute("CREATE TABLE orders (id INT, owner_id TEXT, total INT)")
+            await cursor.execute("INSERT INTO orders VALUES (1, 'ali', 10), (2, 'sara', 20)")
+
+            async def work():
+                context.current().mode = mode
+                query = "COPY (WITH x AS (SELECT * FROM orders WHERE id = %s) SELECT total FROM x) TO STDOUT"
+                async with cursor.copy(statement=query, params=(record,)) as copy:
+                    assert [row async for row in copy.rows()] == [("10",) if record == 1 else ("20",)]
+            return await as_ali({"id": record}, work)
+
+    assert asyncio.run(copied(1)) is None
+    assert asyncio.run(copied(2)) == ("idor" if mode == "block" else None)
