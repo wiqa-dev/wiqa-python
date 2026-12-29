@@ -1,10 +1,11 @@
 """SQL injection for apps that talk to the database directly, without SQLAlchemy or the Django ORM.
 
 Same structural test as sql_guard (user text that breaks out of its place in the SQL), hooked on:
-  * psycopg 3: Cursor / AsyncCursor / ServerCursor .execute and .executemany
+  * psycopg 3: Cursor / AsyncCursor / ServerCursor .execute, .executemany, .stream and .copy
   * psycopg2: connections made with psycopg2.connect() get checking cursors, also when the app names its
     own cursor or connection class (RealDictCursor...)
-  * asyncpg: Connection .execute / .executemany / .fetch / .fetchrow / .fetchval / .prepare / .cursor
+  * asyncpg: Connection .execute / .executemany / .fetch / .fetchrow / .fetchval / .fetchmany / .prepare / .cursor /
+    .copy_from_query
     (pools hand these calls to a connection, so pools are covered)
   * PyMySQL, mysqlclient (MySQLdb), mysql-connector-python (pure, C and asyncio) and aiomysql:
     Cursor.execute / executemany (the SQL text before the driver fills in the parameters)
@@ -18,6 +19,7 @@ Queries with placeholders ($1, %s, ?) and parameters never fire, whatever the us
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import gc
@@ -31,6 +33,8 @@ from typing import Any, Callable
 from . import context, idor, sql_guard, sql_owner, stored
 
 FETCH = ("fetchone", "fetchmany", "fetchall")
+ONE_BY_ONE = ("__next__", "__anext__", "fetchall_unbuffered", "read_next", "_read_next")  # rows taken without FETCH
+MANY = ("executemany", "fetchmany")  # calls that take a list of parameter rows
 RUN = ("execute", "executemany")
 # module -> the driver's own cursor classes are found by looking for these methods
 MYSQL_MODULES = ("MySQLdb.cursors", "mysql.connector.cursor", "mysql.connector.cursor_cext",
@@ -54,6 +58,12 @@ def _check(query: Any, dialect: str, cursor: Any = None, params: Any = None) -> 
     for finding in sql_guard.check(query, inputs, dialect):
         inputs.handle(finding)
     sql_guard.check_write(query, params, inputs)
+
+
+@context.harmless()
+def _check_write(query: str, params: Any) -> None:
+    if (inputs := context.current()) is not None:
+        sql_guard.check_write(query, params, inputs)
 
 
 def _text(query: Any, cursor: Any) -> Any:
@@ -100,7 +110,7 @@ class _AsyncpgCursor:
 
 
 def _query(args: tuple, kwargs: dict) -> Any:
-    return args[0] if args else kwargs.get("query", kwargs.get("command", kwargs.get("operation")))
+    return args[0] if args else kwargs.get("query", kwargs.get("command", kwargs.get("operation", kwargs.get("statement"))))
 
 
 def _params(args: tuple, kwargs: dict) -> Any:
@@ -134,12 +144,12 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
     if inspect.iscoroutinefunction(original):
         @functools.wraps(original)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            many = original.__name__ == "executemany"
+            many = original.__name__ in MANY
             if many:
                 args, kwargs = _rows_kept(args, kwargs)
-            _check(_query(args, kwargs), dialect, self, _params(args, kwargs))
             asyncpg = original.__module__.startswith("asyncpg")
             params = list(args[1:]) if asyncpg and not many else _params(args, kwargs)
+            _check(_query(args, kwargs), dialect, self, params)
             for asked in _questions(_query(args, kwargs), params, dialect, "$" if asyncpg else "%s", self, many):
                 await sql_owner.ask_async(asked, (lambda: _AsyncpgCursor(self)) if asyncpg else _new_cursor(self))
             result = await original(self, *args, **kwargs)
@@ -161,6 +171,134 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
         return original(self, *args, **kwargs)
     wrapper._wiqa = True  # type: ignore[attr-defined]
     return wrapper
+
+
+class _AskedFirst:
+    """What asyncpg's cursor() gives, for a statement whose record has to be asked about before it is read."""
+
+    def __init__(self, factory: Any, questions: list[Any], connection: Any) -> None:
+        self._factory, self._questions, self._connection = factory, questions, connection
+
+    async def _ask(self) -> None:
+        for asked in self._questions:
+            await sql_owner.ask_async(asked, lambda: _AsyncpgCursor(self._connection))
+
+    async def __aiter__(self) -> Any:
+        await self._ask()
+        async for row in self._factory:
+            yield row
+
+    def __await__(self) -> Any:
+        return self._opened().__await__()
+
+    async def _opened(self) -> Any:
+        await self._ask()
+        return await self._factory
+
+
+def _patch_asyncpg_cursor(cls: Any, statement: Callable[[Any, tuple], tuple[Any, tuple]]) -> None:
+    """cursor() of a connection or a prepared statement: it answers at once, and the database is asked when it is used."""
+    original = cls.__dict__.get("cursor")
+    if original is None or getattr(original, "_wiqa", False):
+        return
+
+    @functools.wraps(original)
+    def cursor(self: Any, *args: Any, **kwargs: Any) -> Any:
+        query, params = statement(self, args)
+        if query is None:
+            query = _query(args, kwargs)
+        if cls.__name__ == "Connection":
+            _check(query, "postgresql", self, list(params))
+        questions = _questions(query, list(params), "postgresql", "$", self)
+        factory = original(self, *args, **kwargs)
+        return _AskedFirst(factory, questions, getattr(self, "_connection", self)) if questions else factory
+    cursor._wiqa = True  # type: ignore[attr-defined]
+    cls.cursor = cursor
+
+
+def _patch_asyncpg_statement(cls: Any) -> None:
+    """A prepared statement: its text was judged by prepare(), whose record it reads is asked with the values."""
+    for name in ("fetch", "fetchval", "fetchrow", "fetchmany", "executemany"):
+        original = cls.__dict__.get(name)
+        if original is not None and not getattr(original, "_wiqa", False):
+            setattr(cls, name, _asked_first(original, name in MANY))
+
+
+def _asked_first(original: Callable[..., Any], many: bool) -> Callable[..., Any]:
+    async def judged(self: Any, args: tuple, kwargs: dict) -> Any:
+        if many and args:
+            args = (_listed(args[0]), *args[1:])
+        elif many and "args" in kwargs:
+            kwargs["args"] = _listed(kwargs["args"])
+        params = (args[0] if args else kwargs.get("args")) if many else list(args)
+        _check_write(self._query, params)
+        for asked in _questions(self._query, params, "postgresql", "$", self, many):
+            await sql_owner.ask_async(asked, lambda: _AsyncpgCursor(self._connection))
+        return await original(self, *args, **kwargs)
+
+    @functools.wraps(original)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:  # a plain function around an async one, as asyncpg's is
+        return judged(self, args, kwargs) if context.current() is not None else original(self, *args, **kwargs)
+    wrapper._wiqa = True  # type: ignore[attr-defined]
+    return wrapper
+
+
+def _patch_stream(cls: Any) -> None:
+    """psycopg's cursor.stream(): it sends the statement itself and hands its rows out one by one."""
+    original = cls.__dict__.get("stream")
+    if original is None or getattr(original, "_wiqa", False):
+        return
+    if inspect.isasyncgenfunction(original):
+        @functools.wraps(original)
+        async def stream(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            _check(query, "postgresql", self, params)
+            for asked in _questions(query, params, "postgresql", "%s", self):
+                await sql_owner.ask_async(asked, _new_cursor(self))
+            rows = original(self, query, params, **kwargs)
+            try:
+                async for row in rows:
+                    yield _kept(row)
+            finally:
+                if not rows.ag_running:  # the loop is closing down, and closes it by itself
+                    await rows.aclose()
+    else:
+        @functools.wraps(original)
+        def stream(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            _check(query, "postgresql", self, params)
+            for asked in _questions(query, params, "postgresql", "%s", self):
+                sql_owner.ask(asked, _new_cursor(self))
+            rows = original(self, query, params, **kwargs)
+            try:
+                for row in rows:
+                    yield _kept(row)
+            finally:
+                rows.close()
+    stream._wiqa = True  # type: ignore[attr-defined]
+    cls.stream = stream
+
+
+def _patch_copy(cls: Any) -> None:
+    """psycopg's cursor.copy(): the async one is judged where it is entered, since only there can the database be asked."""
+    original = cls.__dict__.get("copy")
+    if original is None or getattr(original, "_wiqa", False):
+        return
+    if not inspect.isasyncgenfunction(inspect.unwrap(original)):
+        _patch(cls, ("copy",), "postgresql")
+        return
+
+    @contextlib.asynccontextmanager
+    async def judged(self: Any, statement: Any, params: Any, kwargs: dict) -> Any:
+        _check(statement, "postgresql", self, params)
+        for asked in _questions(statement, params, "postgresql", "%s", self):
+            await sql_owner.ask_async(asked, _new_cursor(self))
+        async with original(self, statement, params, **kwargs) as copy:
+            yield copy
+
+    @functools.wraps(original)
+    def copy(self: Any, statement: Any, params: Any = None, **kwargs: Any) -> Any:
+        return judged(self, statement, params, kwargs)
+    copy._wiqa = True  # type: ignore[attr-defined]
+    cls.copy = copy
 
 
 def _patch(cls: Any, methods: tuple[str, ...], dialect: str) -> bool:
@@ -185,7 +323,9 @@ def _install_psycopg() -> list[str]:
         if cls is not None and _patch(cls, ("execute", "executemany"), "postgresql"):
             done.append(f"psycopg.{cls.__name__}")
         if cls is not None:
-            stored.watch_methods(cls, FETCH)
+            stored.watch_methods(cls, FETCH + ONE_BY_ONE)
+            _patch_stream(cls)
+            _patch_copy(cls)
     return done
 
 
@@ -238,6 +378,10 @@ class _Psycopg2Cursor:
             sql_owner.ask(asked, _new_cursor(self))
         return super().executemany(query, vars_list)  # type: ignore[misc]
 
+    def copy_expert(self, *args: Any, **kwargs: Any) -> Any:
+        _check(args[0] if args else kwargs.get("sql"), "postgresql", self)
+        return super().copy_expert(*args, **kwargs)  # type: ignore[misc]
+
     def fetchone(self) -> Any:
         return _kept(super().fetchone())  # type: ignore[misc]
 
@@ -267,16 +411,26 @@ def _install_asyncpg() -> list[str]:
         from asyncpg.connection import Connection
     except ImportError:
         return []
-    methods = ("execute", "executemany", "fetch", "fetchrow", "fetchval", "prepare", "cursor")
+    from asyncpg.cursor import Cursor, CursorIterator
+    from asyncpg.prepared_stmt import PreparedStatement
+
+    _patch_asyncpg_statement(PreparedStatement)
+    _patch_asyncpg_cursor(PreparedStatement, lambda self, args: (self._query, args))
+    _patch_asyncpg_cursor(Connection, lambda self, args: (None, args[1:]))
+    stored.watch_methods(PreparedStatement, ("fetch", "fetchrow", "fetchval", "fetchmany"))
+    stored.watch_methods(Cursor, ("fetch", "fetchrow"))
+    stored.watch_methods(CursorIterator, ("__anext__",))
+    methods = ("execute", "executemany", "fetch", "fetchrow", "fetchval", "fetchmany", "prepare", "copy_from_query")
     return ["asyncpg.Connection"] if _patch(Connection, methods, "postgresql") else []
 
 
 def _install_pymysql() -> list[str]:
     try:
-        from pymysql.cursors import Cursor
+        from pymysql.cursors import Cursor, SSCursor
     except ImportError:
         return []
     stored.watch_methods(Cursor, FETCH)
+    stored.watch_methods(SSCursor, FETCH + ONE_BY_ONE)
     return ["pymysql.Cursor"] if _patch(Cursor, ("execute", "executemany"), "mysql") else []
 
 
@@ -293,7 +447,7 @@ def _install_mysql() -> list[str]:
                 continue
             if _patch(cls, RUN, "mysql"):
                 done.append(f"{name}.{cls.__name__}")
-            stored.watch_methods(cls, FETCH)
+            stored.watch_methods(cls, FETCH + ONE_BY_ONE)
     return done
 
 

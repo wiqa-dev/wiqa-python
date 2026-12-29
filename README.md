@@ -16,6 +16,7 @@ This repository is the Python library for **FastAPI, Starlette, Flask and Django
 
 - Secrets in links stay out of the log: a password reset, an email confirmation or an invite link is written as `/reset/***`. Name links of your own in `hide_paths`.
 - A false alarm is gone: a visitor who typed just `order` or `from` was refused in block mode when a statement had a bound value named `:order_id` or `:from`.
+- 0.15.1: `stream()` and `copy()` of psycopg, `copy_expert()` of psycopg2, `fetchmany()` and `copy_from_query()` of asyncpg are judged, and rows read one by one are watched. With `owned_by(..., sql=True)`, asyncpg's cursors no longer fail and its prepared statements are asked about.
 
 **Updating:** `pip install -U wiqa`, then restart the app. Your code stays as it is. All changes: [releases](https://github.com/wiqa-dev/wiqa-python/releases).
 
@@ -227,7 +228,7 @@ One self-contained page for the site owner: attempts, how many were stopped, kin
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"        # Windows: .venv\Scripts\pip
 .venv/bin/python -m demo.attack          # same attacks, without and with wiqa
-.venv/bin/python -m pytest -q            # 896 tests
+.venv/bin/python -m pytest -q            # 904 tests
 ```
 
 ## Limits
