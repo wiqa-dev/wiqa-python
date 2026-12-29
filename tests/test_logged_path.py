@@ -29,6 +29,7 @@ CASES = [
     ("/منتجات/قهوة-عربية-محمصة-250", "/منتجات/قهوة-عربية-محمصة-250"),
     ("/preset/list", "/preset/list"),
     ("/tokenizer/docs", "/tokenizer/docs"),
+    ("/d/a1b2c3d4xxxxxx😀", "/d/a1b2c3d4xxxxxx😀"),
     ("/files/../../etc/passwd", "/files/../../etc/passwd"),
 ]
 SECRET = "aB3xY9kLm2"
