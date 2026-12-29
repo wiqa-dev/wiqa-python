@@ -1,0 +1,24 @@
+name: load
+
+on:
+  push:
+    branches: [safer-faster]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo install --locked oha
+      - run: bash scripts/build_engine.sh
+      - run: bash .github/load/load.sh python "$GITHUB_WORKSPACE" "$RUNNER_TEMP/load-results"
+      - name: Add results to summary
+        if: always()
+        run: if [ -f "$RUNNER_TEMP/load-results/python-load.md" ]; then cat "$RUNNER_TEMP/load-results/python-load.md" >> "$GITHUB_STEP_SUMMARY"; fi
