@@ -76,16 +76,42 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     The whole statement is judged, however long: a cap would let a padded value slip through."""
     key = f"{dialect} {sql}"
     passed = key in _known
+    if passed and _is_nothing_to(sql, inputs):
+        return []
+    strings = inputs.strings
+    # the very same statement again, with nothing more sent or read back since it passed in this request
+    now = (sql, dialect, len(strings), len(inputs.stored))
+    before = inputs.cache.get("sql_judged")
+    if before is not None and before[0] is strings and before[1] == now:
+        return []
     judge = _engine.check_rewritten if passed else _engine.check_sql
     # A user who types ' or "select" shares those with most statements. The same text already passed in a request without
     # them, so only a text that could be an attack by itself is looked for in it.
     finding, clean = inputs.first_of(
         lambda: None if passed else _as_finding(_engine.check_sql(sql, inputs.strings, dialect)),
-        lambda: _as_finding(_engine.check_rewritten(sql, inputs.strings, dialect, lambda: inputs.forms("sql", len(sql)))),
-        lambda: stored.second_order(inputs, lambda values: _as_finding(judge(sql, values, dialect))))
+        lambda: _as_finding(_engine.check_rewritten(sql, inputs.strings, dialect, lambda: inputs.forms("sql", len(sql))))
+        if _engine.may_be_rewritten(sql, inputs.essence) else None,
+        lambda: stored.second_order(inputs, f"{'known' if passed else 'new'} {key}", lambda values: _as_finding(judge(sql, values, dialect))))
     if clean:
         _remember(key, inputs)
+        inputs.cache["sql_judged"] = (strings, now)
     return [] if finding is None else [finding]
+
+
+def _is_nothing_to(sql: str, inputs: context.RequestInputs) -> bool:
+    """Can nothing that was sent or read back stand in this statement as an attack? Asked of one that passed before, where only
+    an attack by itself counts, and while nobody read the request: True is certain, and spares reading it."""
+    sent = inputs.unread_essence()
+    if sent is None:
+        return False
+    # the very same statement again, with nothing more read back
+    now = (sql, len(inputs.stored))
+    if inputs.cache.get("nothing_to") == now:
+        return True
+    if _engine.may_be_rewritten(sql, lambda: sent) or _engine.may_be_rewritten(sql, lambda: stored.essence(inputs)):
+        return False
+    inputs.cache["nothing_to"] = now
+    return True
 
 
 def _as_finding(result: _engine.Result) -> Finding | None:

@@ -19,7 +19,7 @@ import inspect
 import re
 from typing import Any, Callable
 
-from . import context
+from . import _engine, context
 from .detect import Finding
 
 # Budgets per request, no length limit per text: a stored name padded to any length is still kept.
@@ -27,12 +27,32 @@ MAX_STORED = 20_000            # risky texts kept
 MAX_STORED_CHARS = 8_000_000   # their total length (the same budget as a request's own text)
 MAX_NODES = 500_000            # values visited per result
 MAX_DEPTH = 6
+MAX_ROWS_AT_ONCE = 1000
+MAX_PASSED = 1000              # statements remembered as judged
 MIN_LEN = 3
 RISKY = re.compile(r"""['"`;|&$<>]|--|/\*|#|\(\s*select\b|\bunion\b""", re.IGNORECASE)
 
 
+_SIGNS = tuple("'\"`;|&$<>#") + ("--", "/*")
+
+
+def risky(text: str) -> bool:
+    """RISKY.search(text), many times faster on a long ordinary text."""
+    for sign in _SIGNS:
+        if sign in text:
+            return True
+    if "(" not in text:
+        lower = text.lower()
+        if "un" not in lower or "on" not in lower:
+            return False
+    return RISKY.search(text) is not None
+
+
+_PLAIN = frozenset((int, float, bool, bytes))  # most values of a row: nothing in them to read
+
+
 def _keep(inputs: context.RequestInputs, text: str) -> None:
-    if len(text) < MIN_LEN or text in inputs.stored or not RISKY.search(text):
+    if len(text) < MIN_LEN or text in inputs.stored or not risky(text):
         return
     used = inputs.cache.get("stored_chars", 0)
     if len(inputs.stored) >= MAX_STORED or used + len(text) > MAX_STORED_CHARS:
@@ -41,11 +61,29 @@ def _keep(inputs: context.RequestInputs, text: str) -> None:
     inputs.cache["stored_chars"] = used + len(text)
 
 
+def essence(inputs: context.RequestInputs) -> str:
+    """The texts that were read back as _engine.may_be_rewritten looks at them."""
+    kept = len(inputs.stored)
+    count, text = inputs.cache.get("stored_essence", (0, ""))
+    if count != kept:
+        text += _engine.essence_kept(list(inputs.stored)[count:])
+        inputs.cache["stored_essence"] = (kept, text)
+    return text
+
+
 @context.harmless()
 def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
     """Keep the risky text found in a database result: rows, a document, or a list of them."""
     if inputs is None or result is None:
         return
+    if type(result) is list and len(result) <= MAX_ROWS_AT_ONCE and all(type(row) is tuple for row in result):
+        texts = [value for row in result for value in row if value is not None and type(value) not in _PLAIN]
+        if all(type(text) is str for text in texts):
+            # one look at all of them: what RISKY finds in a text it finds in their line too
+            if texts and risky("\0".join(texts)):
+                for text in dict.fromkeys(texts):
+                    _keep(inputs, text)
+            return
     _absorb(inputs, result, 0, MAX_NODES)
 
 
@@ -58,6 +96,8 @@ def _absorb(inputs, node, depth, remaining):
     if isinstance(node, str):
         _keep(inputs, node)
         return remaining
+    if node is None or type(node) in _PLAIN:
+        return remaining
     if isinstance(node, dict):
         values = node.values()
     elif isinstance(node, (list, tuple)):
@@ -67,23 +107,38 @@ def _absorb(inputs, node, depth, remaining):
     else:
         return remaining
     for value in values:
-        remaining = _absorb(inputs, value, depth + 1, remaining)
+        kind = type(value)
+        if kind is str and depth < MAX_DEPTH:
+            remaining -= 1
+            if len(value) >= MIN_LEN and risky(value):
+                _keep(inputs, value)
+        elif value is None or kind in _PLAIN:
+            remaining -= 1
+        else:
+            remaining = _absorb(inputs, value, depth + 1, remaining)
         if remaining <= 0:
             break
     return remaining
 
 
 @context.harmless()
-def second_order(inputs: context.RequestInputs | None,
+def second_order(inputs: context.RequestInputs | None, about: str,
                  judge: Callable[[list[str]], Finding | None]) -> Finding | None:
-    """The second-order finding for a statement or a command, or None. judge(values) -> Finding."""
+    """The second-order finding for a statement or a command, or None. judge(values) -> Finding.
+    about: what is judged. The same one again, with nothing read back since it passed, has the same answer."""
     if inputs is None or not inputs.stored:
+        return None
+    kept = len(inputs.stored)
+    passed = inputs.cache.setdefault("stored_passed", {})  # -> how many texts were kept then; none ever goes
+    if passed.get(about) == kept:
         return None
     fresh = set(inputs.strings)
     stored = [s for s in inputs.stored if s not in fresh]  # the user's own text is a first-order case
     if not stored:
         return None
     finding = judge(stored)
+    if finding is None and len(passed) < MAX_PASSED:
+        passed[about] = kept
     return Finding("second-order-injection", finding.location, finding.kind) if finding else None
 
 

@@ -15,7 +15,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
-from . import allow, ban, context, cross_site, mass, mongo_guard, redirect, response_guard, sql_guard, upload_guard
+from . import allow, ban, context, cross_site, logged_path, mass, mongo_guard, redirect, response_guard, sql_guard, upload_guard
 from .detect import Finding, scan_request
 from .messages import explain
 
@@ -57,12 +57,13 @@ LOGIN_SPRAY_FACTOR = 4  # failures across all accounts from one address, before 
 
 
 class RequestState:
-    __slots__ = ("engine", "path", "ip", "attacked", "safe_body", "unread", "_reference")
+    __slots__ = ("engine", "path", "ip", "attacked", "safe_body", "flat_body", "unread", "_reference")
 
     def __init__(self, engine, path, ip, attacked=False):
         self.engine, self.path, self.ip = engine, path, ip
         self.attacked = attacked
         self.safe_body = False
+        self.flat_body = False
         self.unread = False  # the body was passed on without being judged
         self._reference = None
 
@@ -116,6 +117,7 @@ class Engine:
         internal_hosts: Iterable[str] | None = None,
         html_fields: Mapping[str, Iterable[str]] | None = None,
         paths: Mapping[str, str | Iterable[str]] | None = None,
+        hide_paths: Iterable[str] | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -149,6 +151,7 @@ class Engine:
         self.internal_hosts = allow.normalize_internal_hosts(internal_hosts)
         self.allows_html = allow.html_rule(html_fields)
         self.path_rule = allow.path_rules(paths)
+        self.logged_path = logged_path.hider(hide_paths)
         self.spared = False  # True for the engine that only watches, see at()
         self._watching: Engine | None = None
         self._warned: set[str] = set()
@@ -215,8 +218,9 @@ class Engine:
 
     @context.harmless(list)
     def scan_request(self, query_pairs: list[tuple[str, str]], body: Any,
-                     form_pairs: list[tuple[str, str]], path: str = "/", safe_query: bool = False, safe_body: bool = False) -> list[Finding]:
-        findings = scan_request(query_pairs, body, form_pairs, safe_query, safe_body)
+                     form_pairs: list[tuple[str, str]], path: str = "/", safe_query: bool = False, safe_body: bool = False,
+                     flat_body: bool = False) -> list[Finding]:
+        findings = scan_request(query_pairs, body, form_pairs, safe_query, safe_body, flat_body)
         return [f for f in findings if not self.allows_html(path, f)] if findings else findings
 
     @context.harmless()
@@ -285,7 +289,7 @@ class Engine:
         if not self.events_file:
             return
         line = json.dumps({"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "action": action,
-                           "kind": kind, "detail": detail, "path": path[:300], "ip": ip or "-", "ref": str(ref)},
+                           "kind": kind, "detail": detail, "path": self.logged_path(path), "ip": ip or "-", "ref": str(ref)},
                           ensure_ascii=False)
         try:
             ban.append(self.events_file, line + "\n")
@@ -294,12 +298,17 @@ class Engine:
 
     # ---- outcomes ----
 
+    def _logged(self, finding: Finding, path: str) -> Finding:
+        """What is wrong with a whole answer is found at its path, which is hidden there too."""
+        return Finding(finding.kind, self.logged_path(path), finding.detail) if finding.location == path else finding
+
     @context.harmless()
     def report(self, finding: Finding, path: str, ip: str | None, ref: str) -> None:
-        text = explain(finding)
+        shown = self._logged(finding, path)
+        text = explain(shown)
         self.logger.warning(
             "wiqa %s %s %s %s op=%s ip=%s ref=%s | %s | الحل: %s",
-            self.mode, finding.kind, path, finding.location, finding.detail, ip or "-", ref,
+            self.mode, finding.kind, self.logged_path(path), shown.location, finding.detail, ip or "-", ref,
             text["ar"], text["fix_ar"],
         )
         self._event("blocked" if self.mode == "block" else "seen", finding.kind, finding.detail, path, ip, ref)
@@ -441,9 +450,9 @@ class Engine:
 
     def _log_event(self, finding: Finding, path: str, ip: str | None, ref: str) -> None:
         """Log a finding that is not an attack by this client (no strike)."""
-        text = explain(finding)
+        text = explain(self._logged(finding, path))
         self.logger.warning("wiqa %s %s %s op=%s ip=%s ref=%s | %s | الحل: %s",
-                            self.mode, finding.kind, path, finding.detail, ip or "-", ref, text["ar"], text["fix_ar"])
+                            self.mode, finding.kind, self.logged_path(path), finding.detail, ip or "-", ref, text["ar"], text["fix_ar"])
         self._event("warning", finding.kind, finding.detail, path, ip, ref)
         if self.on_finding is not None:
             self.on_finding(finding, path)

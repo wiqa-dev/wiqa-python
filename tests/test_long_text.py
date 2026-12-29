@@ -148,3 +148,14 @@ def test_the_engine_answers_at_once_whatever_the_shape_and_the_number_of_the_val
     for _ in range(20_000):
         nested = {"variables": nested}
     _quick(lambda: is_login_attempt(nested, []))
+
+
+def test_text_read_back_is_judged_again_when_there_is_more_of_it() -> None:
+    from wiqa import sql_guard, stored
+    inputs = context.collect([], None, [], "/a", [("q", "shoes")])
+    sql = "SELECT * FROM notes WHERE author = 'x' OR 1=1 -- '"
+    stored.absorb(inputs, [{"note": "Today's stock; the dog's item is 'new' and good. " * 4000}])
+    _quick(lambda: [sql_guard.check("SELECT * FROM p WHERE id > ?", inputs, "sqlite") for _ in range(100)])
+    assert sql_guard.check(sql, inputs, "sqlite") == []  # nothing that was read back stands in it
+    stored.absorb(inputs, [{"name": "x' OR 1=1 -- "}])
+    assert [f.kind for f in sql_guard.check(sql, inputs, "sqlite")] == ["second-order-injection"]

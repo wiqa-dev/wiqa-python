@@ -227,10 +227,37 @@ def test_a_json_body_is_called_safe_as_one_pattern_would():
     import random
     import re
     from wiqa import middleware
-    whole = re.compile(rb'(?:[^"\\($<&%]|"[A-Za-z0-9 _.,/+\-]*")*\Z')
+    whole = re.compile(rb'(?:[^"\\($<&%]|"[^"\\($<:&%\x00]*")*\Z')
     rng = random.Random(5)
     parts = [b'"', b'"', b":", b"a", b"1", b",", b"{", b"}", b" ", b"<", b"\\", b"\xd9", b'"ab"', b'"a":']
     for _ in range(20_000):
         raw = b"".join(rng.choices(parts, k=rng.randint(0, 12)))
         assert middleware._is_safe_json(raw) == (whole.fullmatch(raw) is not None), raw
     assert middleware._is_safe_json(b'"a":1,' * 5_000) and not middleware._is_safe_json(b'"a":1,' * 5_000 + b'"a:b"')
+
+
+def test_a_body_that_is_not_walked_holds_nothing_that_a_walk_finds():
+    rng = random.Random(9)
+    words = ["a", "محمد", "'", ";", "<b>", "$ne", "a[$gt]", "(a+)+", "javascript:x", "&#60;", "%3C", "\\", '"', "?", "[", "{", "\x01", " ", "\u3c3c", "\u2424", "\ufb1d"]
+
+    def made(depth=0):
+        kind = rng.random()
+        if depth > 3 or kind < .5:
+            return rng.choice(["".join(rng.choices(words, k=rng.randint(0, 3))), 5, None, True])
+        if kind < .7:
+            return [made(depth + 1) for _ in range(rng.randint(0, 3))]
+        return {"".join(rng.choices(words, k=rng.randint(0, 2))): made(depth + 1) for _ in range(rng.randint(0, 3))}
+
+    skipped = 0
+    for _ in range(20_000):
+        raw = json.dumps(made(), ensure_ascii=rng.random() < .2).encode(rng.choice(["utf-8", "utf-8", "utf-8", "utf-16", "utf-16-le", "utf-16-be", "utf-32"]))
+        state = RequestState(Engine(guard_queries=False), '/', None) if not skipped else state
+        state.safe_body = state.flat_body = False
+        body, form = _parse(raw, True, False, state)
+        if state.flat_body:
+            skipped += 1
+            assert detect.scan_json(body) == [], raw
+    assert skipped > 4_000
+    for depth in (detect.MAX_DEPTH - 1, detect.MAX_DEPTH + 1):
+        body, form = _parse(b"[" * depth + b"]" * depth, True, False, state)
+        assert detect.scan_request([], body, form, True, state.safe_body, state.flat_body) == detect.scan_json(body)

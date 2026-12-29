@@ -69,13 +69,14 @@ class WiqaWSGIMiddleware:
         internal_hosts: Iterable[str] | None = None,
         html_fields: Mapping[str, Iterable[str]] | None = None,
         paths: Mapping[str, str | Iterable[str]] | None = None,
+        hide_paths: Iterable[str] | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
                              max_upload, cross_site, trusted_origins, events_file, bans_file,
-                             redirect_hosts, mass_assignment, internal_hosts, html_fields, paths)
+                             redirect_hosts, mass_assignment, internal_hosts, html_fields, paths, hide_paths)
 
     @property
     def mode(self) -> str:
@@ -111,7 +112,7 @@ class WiqaWSGIMiddleware:
         if locked:
             return _respond(start_response, *engine.login_locked_response(locked, ref))
 
-        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
+        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body, ref.flat_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         findings = engine.refused(findings, path, ip, ref)

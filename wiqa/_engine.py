@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
 
-OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE, OP_FORMS, OP_REWRITTEN = range(1, 14)
+OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE, OP_FORMS, OP_REWRITTEN, OP_CORES, OP_ESSENCE = range(1, 16)
 _NAMES = {"win32": "wiqa_engine.dll", "darwin": "libwiqa_engine.dylib"}
 
 Result = Optional[Tuple[str, str, str]]
@@ -69,7 +69,12 @@ _pack = struct.Struct("<I").pack
 
 
 def _encode(args: Iterable[object]) -> bytes:
-    return b"".join(_pack(len(e)) + e for e in (str(a).encode("utf-8", "replace") for a in args))
+    pieces = []
+    for arg in args:
+        piece = str(arg).encode("utf-8", "replace")
+        pieces.append(_pack(len(piece)))
+        pieces.append(piece)
+    return b"".join(pieces)
 
 
 def call(op: int, args: Iterable[object]) -> str:
@@ -185,15 +190,66 @@ def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
     return _result(call(OP_SQL, [sql, dialect, *hits])) if hits else None
 
 
-# Statements longer than this are judged inside the engine: what an app may make of the texts is not brought here then.
+_LONG_PLAIN = 10_000  # a longer statement is not looked at in a moment first
+
+
+@functools.lru_cache(maxsize=2000)
+def _cores(sql: str) -> tuple[str, ...]:
+    out = call(OP_CORES, [lower(sql)])
+    return tuple(json.loads(out)) if out else ()
+
+
+def essence(users: Iterable[str]) -> str:
+    """What is left of these texts when all that an app may add, drop or spell in another way is gone."""
+    texts = [u for u in users if not (u.isalnum() and u.isascii() and u.lower() not in _SQL_WORDS)]
+    return call(OP_ESSENCE, texts) if texts else ""
+
+
+# sql::meaningful is false for an ASCII word that is not one of its keywords, and then the text is nothing in the essence.
+_SQL_WORDS = frozenset(
+    "or and not union select insert update delete drop exec execute sleep benchmark waitfor having order group limit "
+    "offset like null into from where".split())
+_LONGEST_KEPT = 512
+
+
+@functools.lru_cache(maxsize=1000)
+def _essence_of(text: str) -> str:
+    return essence((text,))
+
+
+def essence_kept(texts: list[str]) -> str:
+    """essence() for texts that many requests share: the browser's name, rows of the app's own tables. Never for what a
+    user typed: these stay in memory."""
+    if len(texts) > 50:
+        return essence(texts)
+    return "".join([_essence_of(t) if len(t) <= _LONGEST_KEPT else essence((t,)) for t in texts])
+
+
+def may_be_rewritten(sql: str, of: Callable[[], str]) -> bool:
+    """Can what an app made of the user's texts stand in this statement as an attack (wiqa-engine/src/glance.rs)? False is
+    certain, and spares making their forms. of(): the essence of the texts, asked for only when the statement has anything
+    that an attack could be a part of."""
+    if len(sql) > _LONG_PLAIN:
+        return True
+    cores = _cores(sql)
+    if not cores:
+        return False
+    texts = of()  # an empty core stands for too many: it is in every text, and in none too
+    for core in cores:
+        if core in texts:
+            return True
+    return False
+
+
+# For a statement longer than this, what an app may make of the texts is not brought here.
 _LONG_STATEMENT = 20_000
 
 
 def check_rewritten(sql: str, users: Iterable[str], dialect: str = "", made: Callable[[], list[str]] | None = None) -> Result:
     """The statement against what the app may have made of these texts. made(): their forms, when somebody keeps them."""
-    if len(sql) > _LONG_STATEMENT:
-        return _result(call(OP_REWRITTEN, [lower(sql), dialect, *users]))
-    return check_sql(lower(sql), made() if made else forms(users, "sql", len(sql) * 3), dialect)
+    if made and len(sql) <= _LONG_STATEMENT:
+        return check_sql(lower(sql), made(), dialect)
+    return _result(call(OP_REWRITTEN, [lower(sql), dialect, *users]))
 
 
 def check_template(source: str, users: Iterable[str], syntax: str) -> Result:

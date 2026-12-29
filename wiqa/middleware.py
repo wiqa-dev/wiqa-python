@@ -28,7 +28,7 @@ from urllib.parse import parse_qsl
 from . import context
 from .allow import UNREAD
 from .core import DEFAULT_BAN_MINUTES, DEFAULT_LOGIN_MINUTES, DEFAULT_MAX_BODY, MODES, RequestState, Engine, install_guards
-from .detect import Finding, REQUEST_MARKERS
+from .detect import MAX_DEPTH, MAX_NODES, Finding, REQUEST_MARKERS
 from .upload_guard import DEFAULT_MAX_UPLOAD, FormScan
 from .response_guard import MAX_INSPECTED_ERROR_BODY, is_login_attempt, login_accounts, login_mark
 
@@ -69,13 +69,14 @@ class WiqaMiddleware:
         internal_hosts: Iterable[str] | None = None,
         html_fields: Mapping[str, Iterable[str]] | None = None,
         paths: Mapping[str, str | Iterable[str]] | None = None,
+        hide_paths: Iterable[str] | None = None,
     ) -> None:
         self.app = app
         self.engine = Engine(mode, max_body, logger, on_finding, guard_queries, block_message,
                              ban_after, ban_minutes, ban_message, client_ip_header,
                              login_limit, login_minutes, hide_errors, trusted_proxies,
                              max_upload, cross_site, trusted_origins, events_file, bans_file,
-                             redirect_hosts, mass_assignment, internal_hosts, html_fields, paths)
+                             redirect_hosts, mass_assignment, internal_hosts, html_fields, paths, hide_paths)
 
     @property
     def mode(self) -> str:
@@ -119,7 +120,7 @@ class WiqaMiddleware:
             await _send(send, *engine.login_locked_response(locked, ref))
             return
 
-        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body) + (form.findings if form else [])
+        findings = engine.scan_request(query_pairs, body, form_pairs, path, safe_query, ref.safe_body, ref.flat_body) + (form.findings if form else [])
         if too_large:
             findings.append(Finding("oversized-input", "body", "too-large"))
         findings = engine.refused(findings, path, ip, ref)
@@ -361,8 +362,9 @@ def refuses_big(content_type: str, head: bytes) -> bool:
     return False  # a line that is JSON by itself is one of many
 
 
-# Quotes are consumed whole. No escape can introduce a marker inside a JSON string.
-_SAFE_RUN = re.compile(rb'(?:[^"\\($<&%]+|"[A-Za-z0-9 _.,/+\-]*"){0,1000}')
+# Quotes are consumed whole. No escape can introduce a marker inside a JSON string, and no part of a letter that is not ASCII
+# is one (a zero byte is UTF-16, where that is not so).
+_SAFE_RUN = re.compile(rb'(?:[^"\\($<&%]+|"[^"\\($<:&%\x00]*"){0,1000}')
 
 
 def _is_safe_json(raw: bytes) -> bool:
@@ -412,6 +414,7 @@ def _parse(raw: bytes, is_json: bool, is_form: bool, state=None) -> tuple[Any, l
     if is_json:
         if state is not None:
             state.safe_body = _is_safe_json(raw)
+            state.flat_body = state.safe_body and len(raw) < MAX_NODES and raw.count(b"{") + raw.count(b"[") < MAX_DEPTH
         try:
             return json.loads(raw), []
         except (ValueError, UnicodeDecodeError, RecursionError):
