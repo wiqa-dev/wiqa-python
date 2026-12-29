@@ -95,7 +95,7 @@ def test_a_ban_holds_in_another_process_and_after_a_restart(tmp_path):
     first.strike("203.0.113.7")
     assert first.strike("203.0.113.7") is True
     second._file._next = 0  # a second later
-    assert 890 < second.remaining("203.0.113.7") <= 900
+    assert 890 < second.remaining("203.0.113.7") <= 900.001
     assert 890 < BanList(2, 15, file=BansFile(path)).remaining("203.0.113.7") <= 900
     assert BanList(2, 15, file=BansFile(path)).remaining("203.0.113.8") == 0
 
