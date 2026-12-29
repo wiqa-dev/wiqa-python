@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [main, read-as-they-come]
+    branches: [main]
   pull_request:
 
 permissions:
