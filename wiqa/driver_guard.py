@@ -1,10 +1,11 @@
 """SQL injection for apps that talk to the database directly, without SQLAlchemy or the Django ORM.
 
 Same structural test as sql_guard (user text that breaks out of its place in the SQL), hooked on:
-  * psycopg 3: Cursor / AsyncCursor / ServerCursor .execute and .executemany
+  * psycopg 3: Cursor / AsyncCursor / ServerCursor .execute, .executemany, .stream and .copy
   * psycopg2: connections made with psycopg2.connect() get checking cursors, also when the app names its
     own cursor or connection class (RealDictCursor...)
-  * asyncpg: Connection .execute / .executemany / .fetch / .fetchrow / .fetchval / .prepare / .cursor
+  * asyncpg: Connection .execute / .executemany / .fetch / .fetchrow / .fetchval / .fetchmany / .prepare / .cursor /
+    .copy_from_query
     (pools hand these calls to a connection, so pools are covered)
   * PyMySQL, mysqlclient (MySQLdb), mysql-connector-python (pure, C and asyncio) and aiomysql:
     Cursor.execute / executemany (the SQL text before the driver fills in the parameters)
@@ -31,6 +32,8 @@ from typing import Any, Callable
 from . import context, idor, sql_guard, sql_owner, stored
 
 FETCH = ("fetchone", "fetchmany", "fetchall")
+ONE_BY_ONE = ("__next__", "__anext__", "fetchall_unbuffered", "read_next", "_read_next")  # rows taken without FETCH
+MANY = ("executemany", "fetchmany")  # calls that take a list of parameter rows
 RUN = ("execute", "executemany")
 # module -> the driver's own cursor classes are found by looking for these methods
 MYSQL_MODULES = ("MySQLdb.cursors", "mysql.connector.cursor", "mysql.connector.cursor_cext",
@@ -134,7 +137,7 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
     if inspect.iscoroutinefunction(original):
         @functools.wraps(original)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            many = original.__name__ == "executemany"
+            many = original.__name__ in MANY
             if many:
                 args, kwargs = _rows_kept(args, kwargs)
             _check(_query(args, kwargs), dialect, self, _params(args, kwargs))
@@ -163,6 +166,39 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
     return wrapper
 
 
+def _patch_stream(cls: Any) -> None:
+    """psycopg's cursor.stream(): it sends the statement itself and hands its rows out one by one."""
+    original = cls.__dict__.get("stream")
+    if original is None or getattr(original, "_wiqa", False):
+        return
+    if inspect.isasyncgenfunction(original):
+        @functools.wraps(original)
+        async def stream(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            _check(query, "postgresql", self, params)
+            for asked in _questions(query, params, "postgresql", "%s", self):
+                await sql_owner.ask_async(asked, _new_cursor(self))
+            rows = original(self, query, params, **kwargs)
+            try:
+                async for row in rows:
+                    yield _kept(row)
+            finally:
+                await rows.aclose()
+    else:
+        @functools.wraps(original)
+        def stream(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            _check(query, "postgresql", self, params)
+            for asked in _questions(query, params, "postgresql", "%s", self):
+                sql_owner.ask(asked, _new_cursor(self))
+            rows = original(self, query, params, **kwargs)
+            try:
+                for row in rows:
+                    yield _kept(row)
+            finally:
+                rows.close()
+    stream._wiqa = True  # type: ignore[attr-defined]
+    cls.stream = stream
+
+
 def _patch(cls: Any, methods: tuple[str, ...], dialect: str) -> bool:
     patched = False
     for name in methods:
@@ -185,7 +221,9 @@ def _install_psycopg() -> list[str]:
         if cls is not None and _patch(cls, ("execute", "executemany"), "postgresql"):
             done.append(f"psycopg.{cls.__name__}")
         if cls is not None:
-            stored.watch_methods(cls, FETCH)
+            stored.watch_methods(cls, FETCH + ONE_BY_ONE)
+            _patch_stream(cls)
+            _patch(cls, ("copy",), "postgresql")
     return done
 
 
@@ -238,6 +276,10 @@ class _Psycopg2Cursor:
             sql_owner.ask(asked, _new_cursor(self))
         return super().executemany(query, vars_list)  # type: ignore[misc]
 
+    def copy_expert(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        _check(sql, "postgresql", self)
+        return super().copy_expert(sql, *args, **kwargs)  # type: ignore[misc]
+
     def fetchone(self) -> Any:
         return _kept(super().fetchone())  # type: ignore[misc]
 
@@ -267,16 +309,23 @@ def _install_asyncpg() -> list[str]:
         from asyncpg.connection import Connection
     except ImportError:
         return []
-    methods = ("execute", "executemany", "fetch", "fetchrow", "fetchval", "prepare", "cursor")
+    from asyncpg.cursor import Cursor, CursorIterator
+    from asyncpg.prepared_stmt import PreparedStatement
+
+    stored.watch_methods(PreparedStatement, ("fetch", "fetchrow", "fetchval", "fetchmany"))
+    stored.watch_methods(Cursor, ("fetch", "fetchrow"))
+    stored.watch_methods(CursorIterator, ("__anext__",))
+    methods = ("execute", "executemany", "fetch", "fetchrow", "fetchval", "fetchmany", "prepare", "cursor", "copy_from_query")
     return ["asyncpg.Connection"] if _patch(Connection, methods, "postgresql") else []
 
 
 def _install_pymysql() -> list[str]:
     try:
-        from pymysql.cursors import Cursor
+        from pymysql.cursors import Cursor, SSCursor
     except ImportError:
         return []
     stored.watch_methods(Cursor, FETCH)
+    stored.watch_methods(SSCursor, FETCH + ONE_BY_ONE)
     return ["pymysql.Cursor"] if _patch(Cursor, ("execute", "executemany"), "mysql") else []
 
 
@@ -293,7 +342,7 @@ def _install_mysql() -> list[str]:
                 continue
             if _patch(cls, RUN, "mysql"):
                 done.append(f"{name}.{cls.__name__}")
-            stored.watch_methods(cls, FETCH)
+            stored.watch_methods(cls, FETCH + ONE_BY_ONE)
     return done
 
 

@@ -223,3 +223,158 @@ def test_mongodb():
         assert await as_ali({"id": 2}, lambda: found.find_one({"_id": 2})) == "idor"
         assert (await as_ali({"id": 1}, lambda: found.find_one({"_id": 1})))["total"] == 11
     asyncio.run(with_motor())
+
+
+# ---------- a dangerous text that was stored earlier, read back in each way a driver has ----------
+STORED = "x' OR 1=1 -- "
+
+
+def _seed(run):
+    run("DROP TABLE IF EXISTS notes")
+    run("CREATE TABLE notes (id INT, n VARCHAR(40))")
+    run("INSERT INTO notes VALUES (0, 'bob'), (1, 'x'' OR 1=1 -- ')")
+
+
+def _pg_ways():
+    import psycopg
+    import psycopg2
+    three = psycopg.connect(dbname="wiqa", autocommit=True, **PG)
+    two = psycopg2.connect(dbname="wiqa", **PG)
+    two.autocommit = True
+    _seed(three.execute)
+
+    def use3(value):
+        return three.execute(f"SELECT n FROM notes WHERE n = '{value}'").fetchall()
+
+    def use2(value):
+        cursor = two.cursor()
+        cursor.execute(f"SELECT n FROM notes WHERE n = '{value}'")
+
+    def iterate2(sql):
+        cursor = two.cursor()
+        cursor.execute(sql)
+        return next(iter(cursor))
+
+    def server(sql):
+        with three.transaction(), three.cursor(name="c") as cursor:
+            cursor.execute(sql)
+            return next(iter(cursor))
+    return {
+        "psycopg fetchone": (lambda sql: three.execute(sql).fetchone(), use3),
+        "psycopg for": (lambda sql: next(iter(three.execute(sql))), use3),
+        "psycopg stream": (lambda sql: list(three.cursor().stream(sql))[0], use3),
+        "psycopg server cursor": (server, use3),
+        "psycopg2 for": (iterate2, use2),
+    }
+
+
+def _my_ways():
+    import pymysql
+    import pymysql.cursors
+    connection = pymysql.connect(database="wiqa", autocommit=True, **MY)
+    _seed(connection.cursor().execute)
+
+    def use(value):
+        connection.cursor().execute(f"SELECT n FROM notes WHERE n = '{value}'")
+
+    def unbuffered(take):
+        def read(sql):
+            with connection.cursor(pymysql.cursors.SSCursor) as cursor:
+                cursor.execute(sql)
+                return take(cursor)
+        return read
+    return {
+        "pymysql SSCursor for": (unbuffered(lambda c: next(iter(c))), use),
+        "pymysql unbuffered": (unbuffered(lambda c: next(iter(c.fetchall_unbuffered()))), use),
+        "pymysql read_next": (unbuffered(lambda c: c.read_next()), use),
+    }
+
+
+@pytest.mark.parametrize("ways", [_pg_ways, _my_ways])
+def test_every_way_to_read_a_stored_attack(ways):
+    for name, (read, use) in ways().items():
+        for row, expected in ((0, None), (1, "sql-injection")):
+            answer = asyncio.run(as_ali({}, lambda: use(read(f"SELECT n FROM notes WHERE id = {row}")[0]) and None))
+            assert answer == expected, name
+
+
+def test_every_way_to_read_a_stored_attack_asyncpg_and_aiomysql():
+    import aiomysql
+    import asyncpg
+
+    async def main():
+        pg = await asyncpg.connect(database="wiqa", **PG)
+        await pg.execute("DROP TABLE IF EXISTS notes")
+        await pg.execute("CREATE TABLE notes (id INT, n VARCHAR(40))")
+        await pg.execute("INSERT INTO notes VALUES (0, 'bob'), (1, 'x'' OR 1=1 -- ')")
+        my = await aiomysql.connect(db="wiqa", autocommit=True, **MY)
+        async with my.cursor() as cursor:
+            for sql in ("DROP TABLE IF EXISTS notes", "CREATE TABLE notes (id INT, n VARCHAR(40))",
+                        "INSERT INTO notes VALUES (0, 'bob'), (1, 'x'' OR 1=1 -- ')"):
+                await cursor.execute(sql)
+
+        async def prepared(sql):
+            return await (await pg.prepare(sql)).fetchrow()
+
+        async def iterated(sql):
+            async with pg.transaction():
+                return [row async for row in pg.cursor(sql)][0]
+
+        async def by_hand(sql):
+            async with pg.transaction():
+                return await (await pg.cursor(sql)).fetchrow()
+
+        async def many(sql):
+            return (await pg.fetchmany(sql + " AND $1 = 1", [(1,)]))[0]
+
+        async def pg_use(value):
+            await pg.fetch(f"SELECT n FROM notes WHERE n = '{value}'")
+
+        async def unbuffered(sql):
+            async with my.cursor(aiomysql.SSCursor) as cursor:
+                await cursor.execute(sql)
+                return [row async for row in cursor][0]
+
+        async def my_use(value):
+            async with my.cursor() as cursor:
+                await cursor.execute(f"SELECT n FROM notes WHERE n = '{value}'")
+
+        for read, use in ((prepared, pg_use), (iterated, pg_use), (by_hand, pg_use), (many, pg_use), (unbuffered, my_use)):
+            for row, expected in ((0, None), (1, "sql-injection")):
+                async def work(read=read, use=use, row=row):
+                    await use((await read(f"SELECT n FROM notes WHERE id = {row}"))[0])
+                assert await as_ali({}, work) == expected, read.__name__
+        await pg.close()
+        my.close()
+    asyncio.run(main())
+
+
+def test_statements_that_do_not_go_through_execute():
+    """psycopg's stream() and copy(), psycopg2's copy_expert(), asyncpg's fetchmany() and copy_from_query()."""
+    import io
+
+    import asyncpg
+    import psycopg
+    import psycopg2
+    three = psycopg.connect(dbname="wiqa", autocommit=True, **PG)
+    two = psycopg2.connect(dbname="wiqa", **PG)
+    _seed(three.execute)
+
+    def sql(value):
+        return f"SELECT n FROM notes WHERE id = {value}"
+
+    def copy(value):
+        with three.cursor().copy(f"COPY ({sql(value)}) TO STDOUT") as rows:
+            return len(list(rows))
+    for run in (lambda v: len(list(three.cursor().stream(sql(v)))), copy,
+                lambda v: two.cursor().copy_expert(f"COPY ({sql(v)}) TO STDOUT", io.StringIO()) or 1):
+        assert asyncio.run(as_ali({"id": ATTACK}, lambda r=run: r(ATTACK))) == "sql-injection"
+        assert asyncio.run(as_ali({"id": "1"}, lambda r=run: r("1"))) == 1
+
+    async def main():
+        pg = await asyncpg.connect(database="wiqa", **PG)
+        assert await as_ali({"id": ATTACK}, lambda: pg.fetchmany(sql(ATTACK) + " AND $1 = 1", [(1,)])) == "sql-injection"
+        assert await as_ali({"id": ATTACK}, lambda: pg.copy_from_query(sql(ATTACK), output=io.BytesIO())) == "sql-injection"
+        assert await as_ali({"id": "1"}, lambda: pg.copy_from_query(sql("1"), output=io.BytesIO())) == "COPY 1"
+        await pg.close()
+    asyncio.run(main())
