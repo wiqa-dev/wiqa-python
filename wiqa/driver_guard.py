@@ -60,6 +60,12 @@ def _check(query: Any, dialect: str, cursor: Any = None, params: Any = None) -> 
     sql_guard.check_write(query, params, inputs)
 
 
+@context.harmless()
+def _check_write(query: str, params: Any) -> None:
+    if (inputs := context.current()) is not None:
+        sql_guard.check_write(query, params, inputs)
+
+
 def _text(query: Any, cursor: Any) -> Any:
     if hasattr(query, "as_string"):
         try:
@@ -141,9 +147,9 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
             many = original.__name__ in MANY
             if many:
                 args, kwargs = _rows_kept(args, kwargs)
-            _check(_query(args, kwargs), dialect, self, _params(args, kwargs))
             asyncpg = original.__module__.startswith("asyncpg")
             params = list(args[1:]) if asyncpg and not many else _params(args, kwargs)
+            _check(_query(args, kwargs), dialect, self, params)
             for asked in _questions(_query(args, kwargs), params, dialect, "$" if asyncpg else "%s", self, many):
                 await sql_owner.ask_async(asked, (lambda: _AsyncpgCursor(self)) if asyncpg else _new_cursor(self))
             result = await original(self, *args, **kwargs)
@@ -163,6 +169,73 @@ def _wrap(original: Callable[..., Any], dialect: str) -> Callable[..., Any]:
         for asked in _questions(_query(args, kwargs), params, dialect, "%s", self, many):
             sql_owner.ask(asked, _new_cursor(self))
         return original(self, *args, **kwargs)
+    wrapper._wiqa = True  # type: ignore[attr-defined]
+    return wrapper
+
+
+class _AskedFirst:
+    """What asyncpg's cursor() gives, for a statement whose record has to be asked about before it is read."""
+
+    def __init__(self, factory: Any, questions: list[Any], connection: Any) -> None:
+        self._factory, self._questions, self._connection = factory, questions, connection
+
+    async def _ask(self) -> None:
+        for asked in self._questions:
+            await sql_owner.ask_async(asked, lambda: _AsyncpgCursor(self._connection))
+
+    async def __aiter__(self) -> Any:
+        await self._ask()
+        async for row in self._factory:
+            yield row
+
+    def __await__(self) -> Any:
+        return self._opened().__await__()
+
+    async def _opened(self) -> Any:
+        await self._ask()
+        return await self._factory
+
+
+def _patch_asyncpg_cursor(cls: Any, statement: Callable[[Any, tuple], tuple[Any, tuple]]) -> None:
+    """cursor() of a connection or a prepared statement: it answers at once, and the database is asked when it is used."""
+    original = cls.__dict__.get("cursor")
+    if original is None or getattr(original, "_wiqa", False):
+        return
+
+    @functools.wraps(original)
+    def cursor(self: Any, *args: Any, **kwargs: Any) -> Any:
+        query, params = statement(self, args)
+        if query is None:
+            query = _query(args, kwargs)
+        if cls.__name__ == "Connection":
+            _check(query, "postgresql", self, list(params))
+        questions = _questions(query, list(params), "postgresql", "$", self)
+        factory = original(self, *args, **kwargs)
+        return _AskedFirst(factory, questions, getattr(self, "_connection", self)) if questions else factory
+    cursor._wiqa = True  # type: ignore[attr-defined]
+    cls.cursor = cursor
+
+
+def _patch_asyncpg_statement(cls: Any) -> None:
+    """A prepared statement: its text was judged by prepare(), whose record it reads is asked with the values."""
+    for name in ("fetch", "fetchval", "fetchrow", "fetchmany", "executemany"):
+        original = cls.__dict__.get(name)
+        if original is not None and not getattr(original, "_wiqa", False):
+            setattr(cls, name, _asked_first(original, name in MANY))
+
+
+def _asked_first(original: Callable[..., Any], many: bool) -> Callable[..., Any]:
+    @functools.wraps(original)
+    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if many and args:
+            args = (_listed(args[0]), *args[1:])
+        elif many and "args" in kwargs:
+            kwargs["args"] = _listed(kwargs["args"])
+        params = (args[0] if args else kwargs.get("args")) if many else list(args)
+        _check_write(self._query, params)
+        for asked in _questions(self._query, params, "postgresql", "$", self, many):
+            await sql_owner.ask_async(asked, lambda: _AsyncpgCursor(self._connection))
+        return await original(self, *args, **kwargs)
     wrapper._wiqa = True  # type: ignore[attr-defined]
     return wrapper
 
@@ -338,10 +411,13 @@ def _install_asyncpg() -> list[str]:
     from asyncpg.cursor import Cursor, CursorIterator
     from asyncpg.prepared_stmt import PreparedStatement
 
+    _patch_asyncpg_statement(PreparedStatement)
+    _patch_asyncpg_cursor(PreparedStatement, lambda self, args: (self._query, args))
+    _patch_asyncpg_cursor(Connection, lambda self, args: (None, args[1:]))
     stored.watch_methods(PreparedStatement, ("fetch", "fetchrow", "fetchval", "fetchmany"))
     stored.watch_methods(Cursor, ("fetch", "fetchrow"))
     stored.watch_methods(CursorIterator, ("__anext__",))
-    methods = ("execute", "executemany", "fetch", "fetchrow", "fetchval", "fetchmany", "prepare", "cursor", "copy_from_query")
+    methods = ("execute", "executemany", "fetch", "fetchrow", "fetchval", "fetchmany", "prepare", "copy_from_query")
     return ["asyncpg.Connection"] if _patch(Connection, methods, "postgresql") else []
 
 

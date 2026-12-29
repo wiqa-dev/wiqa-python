@@ -400,3 +400,51 @@ def test_async_copy_asks_whose_a_record_is(mode):
 
     assert asyncio.run(copied(1)) is None
     assert asyncio.run(copied(2)) == ("idor" if mode == "block" else None)
+
+
+@pytest.mark.parametrize("mode", ["block", "monitor"])
+def test_asyncpg_cursors_and_prepared_statements_ask_whose_a_record_is(mode):
+    import asyncpg
+    by_id = "SELECT total FROM orders WHERE id = $1"
+
+    async def read_with(way, record):
+        pg = await asyncpg.connect(database="wiqa", **PG)
+        try:
+            await pg.execute("DROP TABLE IF EXISTS orders")
+            await pg.execute("CREATE TABLE orders (id INT, owner_id TEXT, total INT)")
+            await pg.execute("INSERT INTO orders VALUES (1, 'ali', 10), (2, 'sara', 20)")
+
+            async def work():
+                context.current().mode = mode
+                async with pg.transaction():
+                    assert await way(pg, record) == record * 10
+            return await as_ali({"id": record}, work)
+        finally:
+            await pg.close()
+
+    async def each(pg, record):
+        return [row["total"] async for row in pg.cursor(by_id, record)][0]
+
+    async def written_out(pg, record):
+        return [row["total"] async for row in pg.cursor(f"SELECT total FROM orders WHERE id = {int(record)}")][0]
+
+    async def opened(pg, record):
+        return (await (await pg.cursor(by_id, record)).fetchrow())["total"]
+
+    async def prepared(pg, record):
+        return await (await pg.prepare(by_id)).fetchval(record)
+
+    async def prepared_rows(pg, record):
+        return (await (await pg.prepare(by_id)).fetch(record, timeout=5))[0]["total"]
+
+    async def prepared_cursor(pg, record):
+        return [row["total"] async for row in (await pg.prepare(by_id)).cursor(record, prefetch=2)][0]
+
+    async def prepared_many(pg, record):
+        statement = await pg.prepare("UPDATE orders SET total = total WHERE id = $1")
+        await statement.executemany(iter([(record,)]))
+        return record * 10
+
+    for way in (each, written_out, opened, prepared, prepared_rows, prepared_cursor, prepared_many):
+        assert asyncio.run(read_with(way, 1)) is None, way.__name__
+        assert asyncio.run(read_with(way, 2)) == ("idor" if mode == "block" else None), way.__name__
