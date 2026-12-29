@@ -94,6 +94,7 @@ That is all. The database guards install themselves for whichever drivers are pr
 
 - `monitor`: nothing changes for your users. Each finding is logged on the `wiqa` logger, with the reason and how to fix it.
 - `block`: the request gets `403` before the query reaches the database, even if your code catches exceptions with `try/except Exception`.
+- If Wiqa itself makes a mistake: in `monitor` it never reaches your app, the check that failed is skipped and the log names it. In `block` that request fails instead, so an attack cannot get through by breaking a check.
 - `on_finding=callback`: called as `callback(finding, path)` for each finding, to send it to your own alerts.
 - `guard_queries=False`: request checks only.
 - `redirect_hosts=["pay.example.com", ".example.com"]`: other sites the app may send visitors to (a leading dot allows every subdomain). See [Open redirects](#open-redirects).
@@ -102,6 +103,7 @@ That is all. The database guards install themselves for whichever drivers are pr
 - `internal_hosts=["10.0.0.5:9100"]`: internal services users may name, exactly. Passes only when the user sent the address alone; a URL to it is still judged.
 - `html_fields={"/admin/posts/*": ["content", "blocks.html"]}`: body fields that hold HTML on purpose, by path (`*` is one part of it). Skips the XSS check only, so clean the HTML before showing it.
 - `paths={"/webhooks/github": "monitor", "/admin/posts/*": ["xss"]}`: on the first path nothing is refused and everything is still logged; on the second only the XSS check just logs, and every other check still refuses. The path has to be written exactly as declared (one final `/` is ignored, `*` is exactly one part): `//`, `..` or upper case do not get the exception. A mistake in a path or in the name of a check stops the app at start. These findings ban nobody, and a path set to `"monitor"` also answers banned addresses. The names are the kinds you see in the log.
+- `hide_paths=["/share/*"]`: links with a secret in them, for the log: what stands in the place of `*` is written as `***`. What follows a word like `reset`, `verify`, `invite` or `token`, and long random parts, are hidden without it, so a long random order number is hidden too. `on_finding` still gets the real path.
 - `max_body=8_000_000`: the largest JSON or form body that is read and judged. A bigger one is reported as `oversized-input` (and refused in `block`).
 
 ### What a blocked user sees
@@ -301,6 +303,8 @@ Found a way past Wiqa? Please report it privately. See [SECURITY.md](SECURITY.md
 ### الاستخدام
 
 سطرين: `app.add_middleware(WiqaMiddleware, mode="monitor")` في FastAPI، أو `app.wsgi_app = WiqaWSGIMiddleware(app.wsgi_app, mode="monitor")` في Flask، أو `application = WiqaWSGIMiddleware(get_wsgi_application(), mode="monitor")` في Django. ابدأ بـ `monitor`: بيسجّل بس، ومش بيغيّر حاجة لمستخدمينك. ولما تطمّن، حوّل لـ `block`. القيم الحساسة زي الباسوردات عمرها ما بتتكتب في اللوج.
+
+ولو حصل خطأ في وِقاء نفسها: في `monitor` الطلب بيكمل عادي، والفحص اللي وقع بيتساب واللوج بيقول اسمه. وفي `block` الطلب ده بيقف، عشان محدش يعدّي هجمة بإنه يوقّع الفحص.
 
 ### الرسالة والحظر
 
