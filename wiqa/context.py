@@ -160,6 +160,10 @@ class RequestInputs(_Extensions):
         most = 1 << (max(size * 4, 4096) - 1).bit_length()  # bytes; some room, so that few statements ask anew
         return self.derived(f"{kind} {most} {len(self.strings)}", lambda strings: _engine.forms(strings, kind, most))
 
+    def essence(self) -> str:
+        """The user's texts as _engine.may_be_rewritten looks at them."""
+        return self.derived(f"essence {len(self.strings)}", _engine.essence)
+
     def first_of(self, *checks: Callable[[], Finding | None]) -> tuple[Finding | None, bool]:
         """The first finding of these checks that this path is not spared, and whether none found anything: one that
         only logs here must not hide the next."""

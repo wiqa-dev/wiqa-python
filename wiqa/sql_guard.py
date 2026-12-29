@@ -81,7 +81,8 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     # them, so only a text that could be an attack by itself is looked for in it.
     finding, clean = inputs.first_of(
         lambda: None if passed else _as_finding(_engine.check_sql(sql, inputs.strings, dialect)),
-        lambda: _as_finding(_engine.check_rewritten(sql, inputs.strings, dialect, lambda: inputs.forms("sql", len(sql)))),
+        lambda: _as_finding(_engine.check_rewritten(sql, inputs.strings, dialect, lambda: inputs.forms("sql", len(sql))))
+        if _engine.may_be_rewritten(sql, inputs.essence) else None,
         lambda: stored.second_order(inputs, f"{'known' if passed else 'new'} {key}", lambda values: _as_finding(judge(sql, values, dialect))))
     if clean:
         _remember(key, inputs)

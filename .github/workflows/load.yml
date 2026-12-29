@@ -16,9 +16,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: cargo install --locked oha
+      - uses: actions/cache@v4
+        with: {path: ~/.cargo/bin/oha, key: oha-linux}
+      - run: command -v ~/.cargo/bin/oha || cargo install --locked oha
       - run: bash scripts/build_engine.sh
       - run: bash .github/load/load.sh python "$GITHUB_WORKSPACE" "$RUNNER_TEMP/load-results"
-      - name: Add results to summary
-        if: always()
-        run: if [ -f "$RUNNER_TEMP/load-results/python-load.md" ]; then cat "$RUNNER_TEMP/load-results/python-load.md" >> "$GITHUB_STEP_SUMMARY"; fi

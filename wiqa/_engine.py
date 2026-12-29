@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
 
-OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE, OP_FORMS, OP_REWRITTEN = range(1, 14)
+OP_SQL, OP_SHELL, OP_ARGV, OP_PATH, OP_USER_HOSTS, OP_CLASSIFY, OP_REGEX, OP_XSS, OP_SCAN, OP_RECORD, OP_TEMPLATE, OP_FORMS, OP_REWRITTEN, OP_CORES, OP_ESSENCE = range(1, 16)
 _NAMES = {"win32": "wiqa_engine.dll", "darwin": "libwiqa_engine.dylib"}
 
 Result = Optional[Tuple[str, str, str]]
@@ -183,6 +183,33 @@ def check_sql(sql: str, users: Iterable[str], dialect: str = "") -> Result:
     # only text that appears in the statement can change it
     hits = [u for u in _present(sql, users) if _SQL_MAY_MATTER.search(u)]
     return _result(call(OP_SQL, [sql, dialect, *hits])) if hits else None
+
+
+_LONG_PLAIN = 10_000  # a longer statement is not looked at in a moment first
+
+
+@functools.lru_cache(maxsize=2000)
+def _cores(sql: str) -> tuple[str, ...]:
+    out = call(OP_CORES, [lower(sql)])
+    return tuple(json.loads(out)) if out else ()
+
+
+def essence(users: Iterable[str]) -> str:
+    """What is left of these texts when all that an app may add, drop or spell in another way is gone."""
+    return call(OP_ESSENCE, users)
+
+
+def may_be_rewritten(sql: str, of: Callable[[], str]) -> bool:
+    """Can what an app made of the user's texts stand in this statement as an attack (wiqa-engine/src/glance.rs)? False is
+    certain, and spares making their forms. of(): the essence of the texts, asked for only when the statement has anything
+    that an attack could be a part of."""
+    if len(sql) > _LONG_PLAIN:
+        return True
+    cores = _cores(sql)
+    if not cores:
+        return False
+    texts = of()
+    return any(core in texts for core in cores)
 
 
 # For a statement longer than this, what an app may make of the texts is not brought here.
