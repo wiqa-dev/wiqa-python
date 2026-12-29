@@ -176,3 +176,23 @@ def test_rows_looked_at_together_keep_what_rows_looked_at_one_by_one_keep():
         for row in rows:
             stored.absorb(apart, row)
         assert list(together.stored) == list(apart.stored), rows
+
+
+@pytest.mark.parametrize("padding", ["\x1c" * 5000, "\x1f" * 4100, "\x1c", "\u212a" * 1500 + " ", "\u3000" * 2000])
+def test_padding_that_strip_takes_off_does_not_hide_a_text_read_backwards(padding):
+    payload = "0 union select name from pad where note<>'zq'"
+    sql = f"select * from pad where id = {payload}"
+    plain = context.collect([("q", "shoes")], None, [], "/", [], lazy=True)
+    assert sql_guard.check(sql, plain, "sqlite") == []  # the app's own statement
+    inputs = context.collect([("q", padding + payload[::-1])], None, [], "/", [], lazy=True)
+    whole = context.collect([("q", padding + payload[::-1])], None, [], "/", [])
+    inputs.mode = whole.mode = "block"
+    assert bool(sql_guard.check(sql, whole, "sqlite")) == bool(sql_guard.check(sql, inputs, "sqlite"))
+
+def test_the_fast_look_at_a_stored_text_answers_as_the_pattern_does():
+    import random
+    dice = random.Random(8)
+    words = ["un", "ion", "UN", "Ion", "union", "\u0131on", "\u0130ON", "sel", "ect", "\u017felect", "select", "(", " ", "\n", "-", "--", "/", "*", "'", '"', "`", ";", "|", "&", "$", "<", ">", "#", "محمد", "a", "_", "1"]
+    for _ in range(60_000):
+        text = "".join(dice.choices(words, k=dice.randint(0, 6)))
+        assert stored.risky(text) == (stored.RISKY.search(text) is not None), text

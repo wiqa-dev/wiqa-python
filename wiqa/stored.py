@@ -33,11 +33,26 @@ MIN_LEN = 3
 RISKY = re.compile(r"""['"`;|&$<>]|--|/\*|#|\(\s*select\b|\bunion\b""", re.IGNORECASE)
 
 
+_SIGNS = tuple("'\"`;|&$<>#") + ("--", "/*")
+
+
+def risky(text: str) -> bool:
+    """RISKY.search(text), many times faster on a long ordinary text."""
+    for sign in _SIGNS:
+        if sign in text:
+            return True
+    if "(" not in text:
+        lower = text.lower()
+        if "un" not in lower or "on" not in lower:
+            return False
+    return RISKY.search(text) is not None
+
+
 _PLAIN = frozenset((int, float, bool, bytes))  # most values of a row: nothing in them to read
 
 
 def _keep(inputs: context.RequestInputs, text: str) -> None:
-    if len(text) < MIN_LEN or text in inputs.stored or not RISKY.search(text):
+    if len(text) < MIN_LEN or text in inputs.stored or not risky(text):
         return
     used = inputs.cache.get("stored_chars", 0)
     if len(inputs.stored) >= MAX_STORED or used + len(text) > MAX_STORED_CHARS:
@@ -65,7 +80,7 @@ def absorb(inputs: context.RequestInputs | None, result: Any) -> None:
         texts = [value for row in result for value in row if value is not None and type(value) not in _PLAIN]
         if all(type(text) is str for text in texts):
             # one look at all of them: what RISKY finds in a text it finds in their line too
-            if texts and RISKY.search("\0".join(texts)):
+            if texts and risky("\0".join(texts)):
                 for text in dict.fromkeys(texts):
                     _keep(inputs, text)
             return
@@ -95,7 +110,7 @@ def _absorb(inputs, node, depth, remaining):
         kind = type(value)
         if kind is str and depth < MAX_DEPTH:
             remaining -= 1
-            if len(value) >= MIN_LEN and RISKY.search(value):
+            if len(value) >= MIN_LEN and risky(value):
                 _keep(inputs, value)
         elif value is None or kind in _PLAIN:
             remaining -= 1

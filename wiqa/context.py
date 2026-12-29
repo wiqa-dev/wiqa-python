@@ -601,6 +601,10 @@ def _plain_texts(source) -> list[str] | None:
         return None
     if ("{" in line or "[" in line) and any(text.lstrip()[:1] in ("{", "[") for text in texts):
         return None
+    # strip() takes these off and the engine does not; and it reads a long text otherwise than a short one, which such a
+    # text may become when it is stripped or put in lower case.
+    if _STRIPPED_HERE_ONLY.search(line) or (len(line) > MAX_UNREAD_TEXT and any(len(text) > MAX_UNREAD_TEXT for text in texts)):
+        return None
     # Nested JSON and base64 can add operators or reach the depth limit.
     for found in _MAY_BE_BASE64.finditer(line):
         if _is_base64(found.group(1)):
@@ -608,6 +612,8 @@ def _plain_texts(source) -> list[str] | None:
     return texts
 
 
+MAX_UNREAD_TEXT = 1000  # characters: at most 4000 bytes, and the engine's limit for a short text is 4096
+_STRIPPED_HERE_ONLY = re.compile(r"[\x1c-\x1f]")
 _MAY_BE_BASE64 = re.compile(r"(?:^|\0)\s*([A-Za-z0-9+/_-]{6,}={0,2})\s*(?=\0|\Z)")
 
 
