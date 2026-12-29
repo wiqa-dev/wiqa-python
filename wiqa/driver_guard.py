@@ -225,8 +225,7 @@ def _patch_asyncpg_statement(cls: Any) -> None:
 
 
 def _asked_first(original: Callable[..., Any], many: bool) -> Callable[..., Any]:
-    @functools.wraps(original)
-    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+    async def judged(self: Any, args: tuple, kwargs: dict) -> Any:
         if many and args:
             args = (_listed(args[0]), *args[1:])
         elif many and "args" in kwargs:
@@ -236,6 +235,10 @@ def _asked_first(original: Callable[..., Any], many: bool) -> Callable[..., Any]
         for asked in _questions(self._query, params, "postgresql", "$", self, many):
             await sql_owner.ask_async(asked, lambda: _AsyncpgCursor(self._connection))
         return await original(self, *args, **kwargs)
+
+    @functools.wraps(original)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:  # a plain function around an async one, as asyncpg's is
+        return judged(self, args, kwargs) if context.current() is not None else original(self, *args, **kwargs)
     wrapper._wiqa = True  # type: ignore[attr-defined]
     return wrapper
 
