@@ -123,3 +123,26 @@ def test_a_statement_judged_a_moment_ago_is_judged_again_when_more_was_sent_or_r
     read = fresh()
     stored.absorb(read, [(attack,)])
     assert sql_guard.check(sql, read, "sqlite")
+
+
+def test_a_statement_that_passed_is_let_through_without_reading_the_request_only_when_nothing_can_stand_in_it():
+    sql = "SELECT * FROM unread WHERE name = '' OR '1'='1' AND id = ?"
+    headers = [(b"user-agent", b"Mozilla/5.0 (X; Y)")]
+
+    def request(value):
+        inputs = context.collect([("q", value)], None, [], "/", headers, lazy=True)
+        inputs.mode = "block"
+        return inputs
+
+    first = request("shoes")
+    assert sql_guard.check(sql, first, "sqlite") == [] and first._ready & 1
+    again = request("shoes")
+    assert sql_guard.check(sql, again, "sqlite") == [] and not again._ready & 1  # nobody read it
+    stored.absorb(again, [("' OR '1'='1",)])
+    assert [f.kind for f in sql_guard.check(sql, again, "sqlite")] == ["second-order-injection"]
+    for value in ("' OR '1'='1", "JyBPUiAnMSc9JzE=", "%27 OR '1'='1", '{"a": "\' OR \'1\'=\'1"}', "1'='1' RO '"):
+        assert sql_guard.check(sql, request(value), "sqlite"), value
+
+
+def test_a_short_base64_value_is_read_at_once():
+    assert type(context.collect([("a", "JyRuZQ==")], None, [], "/", [], lazy=True)) is context.RequestInputs

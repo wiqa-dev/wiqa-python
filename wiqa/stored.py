@@ -19,7 +19,7 @@ import inspect
 import re
 from typing import Any, Callable
 
-from . import context
+from . import _engine, context
 from .detect import Finding
 
 # Budgets per request, no length limit per text: a stored name padded to any length is still kept.
@@ -43,6 +43,16 @@ def _keep(inputs: context.RequestInputs, text: str) -> None:
         return
     inputs.stored[text] = None
     inputs.cache["stored_chars"] = used + len(text)
+
+
+def essence(inputs: context.RequestInputs) -> str:
+    """The texts that were read back as _engine.may_be_rewritten looks at them."""
+    kept = len(inputs.stored)
+    count, text = inputs.cache.get("stored_essence", (0, ""))
+    if count != kept:
+        text += _engine.essence(list(inputs.stored)[count:])
+        inputs.cache["stored_essence"] = (kept, text)
+    return text
 
 
 @context.harmless()
@@ -73,7 +83,13 @@ def _absorb(inputs, node, depth, remaining):
     else:
         return remaining
     for value in values:
-        remaining = _absorb(inputs, value, depth + 1, remaining)
+        if type(value) in _PLAIN or value is None:
+            remaining -= 1
+        elif type(value) is str and depth < MAX_DEPTH:
+            remaining -= 1
+            _keep(inputs, value)
+        else:
+            remaining = _absorb(inputs, value, depth + 1, remaining)
         if remaining <= 0:
             break
     return remaining

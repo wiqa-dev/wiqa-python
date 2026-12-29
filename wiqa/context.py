@@ -160,6 +160,9 @@ class RequestInputs(_Extensions):
         most = 1 << (max(size * 4, 4096) - 1).bit_length()  # bytes; some room, so that few statements ask anew
         return self.derived(f"{kind} {most} {len(self.strings)}", lambda strings: _engine.forms(strings, kind, most))
 
+    def unread_essence(self) -> str | None:
+        return None
+
     def essence(self) -> str:
         """The user's texts as _engine.may_be_rewritten looks at them."""
         return self.derived(f"essence {len(self.strings)}", _engine.essence)
@@ -445,7 +448,19 @@ _DEFAULTS = {f.name: (f.default, f.default_factory) for f in fields(RequestInput
 class _LazyInputs(RequestInputs):
     """The request, read the first time a check asks for it. Threads of one request share it: a part is announced as
     ready only once it is whole, or a second query at the same moment would be judged against no user text."""
-    __slots__ = ("_source", "_ready", "_lock")
+    __slots__ = ("_source", "_ready", "_lock", "_texts")
+
+    def unread_essence(self) -> str | None:
+        """The essence of the texts as they were sent, when nobody read them yet: the other spellings that collect() gives
+        them have the same one (_plain_texts() let through no text that holds another)."""
+        if self._ready & 1:
+            return None
+        essence = self.cache.get("unread_essence")
+        if essence is None:
+            from . import _engine
+            essence = self.cache["unread_essence"] = _engine.essence(self._texts)
+        return essence
+
 
     def __getattr__(self, name):
         default = _DEFAULTS.get(name)
@@ -539,21 +554,16 @@ def collect(query_pairs, body, form_pairs, path, headers, *, lazy=False) -> Requ
     inputs.mass_body = body
     inputs._source = source
     # Prove the collection budgets before the app acts. Ordinary text needs no transformations here.
-    if not _within_budget(source):
-        return _collect_all(*source)
-    return inputs
+    inputs._texts = _plain_texts(source)
+    return _collect_all(*source) if inputs._texts is None else inputs
 
 
-def _within_budget(source) -> bool:
+def _plain_texts(source) -> list[str] | None:
+    """All that was sent, or None when it has to be read at once: near a limit, or with a text inside another."""
     query, body, form, path, headers = source
-    total = 0
     operators = 0
     pending = [(body, 0)] if body is not None else []
-    if getattr(query, "small", False):
-        total = len(query.raw) * 4
-        texts = [v for pair in form for v in pair]
-    else:
-        texts = [v for pair in (*query, *form) for v in pair]
+    texts = [v for pair in (*query, *form) for v in pair]
     if path and path != "/":
         texts.extend(path.split("/"))
     # A header may have many cookies. Its length also bounds the split cookie values.
@@ -569,7 +579,7 @@ def _within_budget(source) -> bool:
     while pending:
         node, depth = pending.pop()
         if depth > MAX_DEPTH:
-            return False
+            return None
         if isinstance(node, dict):
             operators += sum(str(k).count("$") for k in node)
             texts.extend(str(k) for k in node)
@@ -578,22 +588,28 @@ def _within_budget(source) -> bool:
             pending.extend((v, depth + 1) for v in node)
         elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
             texts.append(str(node))
-    for value in texts:
-        # Without nested encodings, raw + stripped + lower is at most four times the text
-        # (lower can expand Unicode). Near a limit, retain the exact deduplicated calculation.
-        total += len(value) * 4
-        if total > MAX_TOTAL_CHARS:
-            return False
-        if "%" in value or value.lstrip()[:1] in ("{", "["):
-            return False
-        operators += value.count("$")
-        trimmed = value.strip()
-        if len(trimmed) >= 8 and len(trimmed.rstrip("=")) % 4 != 1 and _BASE64.fullmatch(trimmed):
-            decoded = _b64(trimmed)
-            if decoded and not _NOT_TEXT.search(decoded):
-                # Nested JSON and base64 can add operators or reach the depth limit.
-                return False
-    return total <= MAX_TOTAL_CHARS and operators < MAX_OPERATOR_VALUES
+    # Without nested encodings, raw + stripped + lower is at most four times the text
+    # (lower can expand Unicode). Near a limit, retain the exact deduplicated calculation.
+    line = "\0".join(texts)
+    if len(line) * 4 > MAX_TOTAL_CHARS or operators + line.count("$") >= MAX_OPERATOR_VALUES or "%" in line:
+        return None
+    if ("{" in line or "[" in line) and any(text.lstrip()[:1] in ("{", "[") for text in texts):
+        return None
+    # Nested JSON and base64 can add operators or reach the depth limit.
+    if _MAY_BE_BASE64.search(line) and any(_is_base64(text.strip()) for text in texts):
+        return None
+    return texts
+
+
+_MAY_BE_BASE64 = re.compile(r"(?:^|\0)\s*[A-Za-z0-9+/_-]{6,}={0,2}\s*(?:\0|\Z)")
+
+
+def _is_base64(trimmed: str) -> bool:
+    if len(trimmed) < 8 or not _BASE64.match(trimmed):
+        return False
+    decoded = _b64(trimmed)
+    return bool(decoded) and not _NOT_TEXT.search(decoded)
+
 
 def _b64(text: str) -> str:
     if len(text.rstrip("=")) % 4 == 1:

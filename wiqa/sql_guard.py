@@ -74,14 +74,16 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
     """Judged by the Rust engine (the same one wiqa-node uses): user text that changes the statement,
     or text read back from the database earlier in this request that does (second-order injection).
     The whole statement is judged, however long: a cap would let a padded value slip through."""
+    key = f"{dialect} {sql}"
+    passed = key in _known
+    if passed and _is_nothing_to(sql, inputs):
+        return []
     strings = inputs.strings
     # the very same statement again, with nothing more sent or read back since it passed in this request
     now = (sql, dialect, len(strings), len(inputs.stored))
     before = inputs.cache.get("sql_judged")
     if before is not None and before[0] is strings and before[1] == now:
         return []
-    key = f"{dialect} {sql}"
-    passed = key in _known
     judge = _engine.check_rewritten if passed else _engine.check_sql
     # A user who types ' or "select" shares those with most statements. The same text already passed in a request without
     # them, so only a text that could be an attack by itself is looked for in it.
@@ -94,6 +96,14 @@ def check(sql: str, inputs: context.RequestInputs, dialect: str = "") -> list[Fi
         _remember(key, inputs)
         inputs.cache["sql_judged"] = (strings, now)
     return [] if finding is None else [finding]
+
+
+def _is_nothing_to(sql: str, inputs: context.RequestInputs) -> bool:
+    """Can nothing that was sent or read back stand in this statement as an attack? Asked of one that passed before, where only
+    an attack by itself counts, and while nobody read the request: True is certain, and spares reading it."""
+    sent = inputs.unread_essence()
+    return (sent is not None and not _engine.may_be_rewritten(sql, lambda: sent)
+            and not _engine.may_be_rewritten(sql, lambda: stored.essence(inputs)))
 
 
 def _as_finding(result: _engine.Result) -> Finding | None:
